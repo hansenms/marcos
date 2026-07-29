@@ -27,12 +27,17 @@ set (CMAKE_CXX_FLAGS "-O3 -g -Wall -Werror -std=c++17")
 # set (CMAKE_C_FLAGS "-O0 -g -Wall -std=c11")
 # set (CMAKE_CXX_FLAGS "-O0 -g -Wall -std=c++17")
 
-set(SERVER_PATH "../../marcos_server/src")
+set(SERVER_PATH "../../server/src")
 set(SERVER_SRC	${SERVER_PATH}/hardware.cpp
 		${SERVER_PATH}/iface.cpp
 		${SERVER_PATH}/mpack/mpack.c)
 
-set(VERILATOR_THREADS "4" CACHE STRING "Number of Verilator simulation threads")
+# Force single-threaded Verilator to avoid a runtime abort when the
+# Verilator model's build-time thread count doesn't match the
+# VerilatedContext runtime default (which varies between Verilator
+# versions / environments). The sim is small so threading is not
+# useful here anyway.
+set(VERILATOR_THREADS "1" CACHE STRING "Number of Verilator simulation threads")
 
 add_compile_definitions(VERILATOR_BUILD)
 
