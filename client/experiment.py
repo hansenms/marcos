@@ -7,7 +7,7 @@ from collections.abc import Iterator
 import numpy as np
 import matplotlib.pyplot as plt
 
-from local_config import ip_address, port, fpga_clk_freq_MHz, grad_board
+from marcos_config import MarcosConfig, GradBoard
 import grad_board as gb
 import server_comms as sc
 import server_ops as ops
@@ -60,6 +60,7 @@ class Experiment:
     """
 
     def __init__(self,
+                 config: MarcosConfig,
                  lo_freq=1, # MHz
                  rx_t=3.125, # us; multiples of 1/122.88, such as 3.125, are exact, others will be rounded to the nearest multiple of the 122.88 MHz clock
                  seq_dict=None,
@@ -80,11 +81,13 @@ class Experiment:
                  flush_old_rx=False, # when debugging or developing new code, you may accidentally fill up the RX FIFOs - they will not automatically be cleared in case there is important data inside. Setting this true will always read them out and clear them before running a sequence. More advanced manual code can read RX from existing sequences.
                  ):
 
+        self._config = config
+
         # create socket early so that destructor works
         self._close_socket = True
         if prev_socket is None:
             self._s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._s.connect( (ip_address, port) )
+            self._s.connect( (config.ip_address, config.port) )
         else:
             self._s = prev_socket
             self._close_socket = False # do not close previous socket
@@ -95,21 +98,28 @@ class Experiment:
             rx_t = rx_t, rx_t # extend to 2 elements
 
         # TODO: enable variable rates during a single TR
-        self._rx_divs = np.round(np.array(rx_t) * fpga_clk_freq_MHz).astype(np.uint32)
-        self._rx_ts = self._rx_divs / fpga_clk_freq_MHz
+        self._rx_divs = np.round(np.array(rx_t) * config.fpga_clk_freq_MHz).astype(np.uint32)
+        self._rx_ts = self._rx_divs / config.fpga_clk_freq_MHz
 
         if not hasattr(rx_lo, "__len__"):
             rx_lo = rx_lo, rx_lo # extend to 2 elements
         self._rx_lo = rx_lo
 
-        assert grad_board in ('ocra1', 'gpa-fhdo'), "Unknown gradient board!"
-        if grad_board == 'ocra1':
-            gradb_class = gb.OCRA1
+        if config.grad_board == GradBoard.OCRA1:
+            self.gradb = gb.OCRA1(
+                self.server_command,
+                grad_max_update_rate,
+                fpga_clk_freq_MHz=config.fpga_clk_freq_MHz,
+            )
             self._gpa_fhdo_offset_time = 0
         else:
-            gradb_class = gb.GPAFHDO
+            self.gradb = gb.GPAFHDO(
+                self.server_command,
+                grad_max_update_rate,
+                fpga_clk_freq_MHz=config.fpga_clk_freq_MHz,
+                gpa_current_per_volt=config.gpa_fhdo_current_per_volt,
+            )
             self._gpa_fhdo_offset_time = gpa_fhdo_offset_time
-        self.gradb = gradb_class(self.server_command, grad_max_update_rate)
 
         if initial_wait is None:
             # auto-set the initial wait to be long enough for initial gradient configuration to finish, plus 1us for miscellaneous startup
@@ -182,8 +192,8 @@ class Experiment:
         elif len(lo_freq) < 3:
             lo_freq = lo_freq[0], lo_freq[1], lo_freq[0] # extend from 2 to 3 elements
 
-        self._dds_phase_steps = np.round(2**31 / fpga_clk_freq_MHz * np.array(lo_freq)).astype(np.uint32)
-        self._lo_freqs = self._dds_phase_steps * fpga_clk_freq_MHz / (2 ** 31) # real LO freqs -- TODO: print for debugging
+        self._dds_phase_steps = np.round(2**31 / self._config.fpga_clk_freq_MHz * np.array(lo_freq)).astype(np.uint32)
+        self._lo_freqs = self._dds_phase_steps * self._config.fpga_clk_freq_MHz / (2 ** 31) # real LO freqs -- TODO: print for debugging
 
         self._seq_compiled = False # force recompilation
 
@@ -196,7 +206,7 @@ class Experiment:
         ## Various functions to handle the conversion
         def times_us(farr):
             """ farr: float array, times in us units; [0, inf) """
-            return np.round(fpga_clk_freq_MHz * farr).astype(np.int64) # negative values will get rejected at a later stage
+            return np.round(self._config.fpga_clk_freq_MHz * farr).astype(np.int64) # negative values will get rejected at a later stage
 
         def tx_real(farr):
             """ farr: float array, [-1, 1] """
@@ -348,6 +358,7 @@ class Experiment:
         self.add_intdict(initial_cfg, append=self._allow_user_init_cfg)
 
         self._machine_code = np.array( fc.dict2bin(self._seq,
+                                             self._config.grad_board,
                                              self.gradb.bin_config['initial_bufs'],
                                              self.gradb.bin_config['latencies'], # TODO: can add extra manipulation here, e.g. add to another array etc
                                              ), dtype=np.uint32 )
@@ -368,7 +379,7 @@ class Experiment:
 
         def convert_t(t_bin, y):
             # add a zero event in the beginning, and shift the times to the 'user frame'
-            t = np.concatenate( ([0], t_bin) ) /fpga_clk_freq_MHz - self._initial_wait
+            t = np.concatenate( ([0], t_bin) ) / self._config.fpga_clk_freq_MHz - self._initial_wait
             # add a zero value in the beginning of outputs
             y2 = np.concatenate( ([0], y) )
             return t, y2
@@ -524,9 +535,9 @@ class Experiment:
         if not only_if_sim or ops.are_you_real(self._s)[0] == "simulation":
             ops.close_server(self._s)
 
-def test_rx_scaling(lo_freq=0.5, rf_amp=0.5, rf_steps=True, rx_time=50, rx_periods=[600], rx_padding=20, plot_rx=False):
+def test_rx_scaling(config: MarcosConfig, lo_freq=0.5, rf_amp=0.5, rf_steps=True, rx_time=50, rx_periods=[600], rx_padding=20, plot_rx=False):
 
-    expt = Experiment(lo_freq=lo_freq, rx_t=rx_periods[0] / fpga_clk_freq_MHz,
+    expt = Experiment(config=config, lo_freq=lo_freq, rx_t=rx_periods[0] / config.fpga_clk_freq_MHz,
                       fix_cic_scale=False, set_cic_shift=False, allow_user_init_cfg=True, flush_old_rx=True)
     tr_t = 0
     tr_period = rx_time + rx_padding
@@ -552,8 +563,8 @@ def test_rx_scaling(lo_freq=0.5, rf_amp=0.5, rf_steps=True, rx_time=50, rx_perio
         ar1 = np.arange(wds + 1, dtype=int)
         ow = np.ones(wds + 1, dtype=int)
         ow[-1] = 0
-        rate_seq = ( tstart + (rx_wait + ar0) / fpga_clk_freq_MHz, np.array(rx_words) )
-        rate_en_seq = ( tstart + (rx_wait + ar1) / fpga_clk_freq_MHz, ow )
+        rate_seq = ( tstart + (rx_wait + ar0) / config.fpga_clk_freq_MHz, np.array(rx_words) )
+        rate_en_seq = ( tstart + (rx_wait + ar1) / config.fpga_clk_freq_MHz, ow )
 
         value_dict = {
             'tx0': tx_seq, 'tx1': tx_seq,
@@ -572,7 +583,7 @@ def test_rx_scaling(lo_freq=0.5, rf_amp=0.5, rf_steps=True, rx_time=50, rx_perio
     for rt in rx_periods:
         expt.add_flodict( single_pulse_tr( tr_t , rt) )
         tr_t += tr_period
-        rx_lengths.append( int(rx_time * fpga_clk_freq_MHz / rt) + 1)
+        rx_lengths.append( int(rx_time * config.fpga_clk_freq_MHz / rt) + 1)
 
     rxd, msgs = expt.run()
     expt.close_server(True)
@@ -630,8 +641,8 @@ def test_rx_scaling(lo_freq=0.5, rf_amp=0.5, rf_steps=True, rx_time=50, rx_perio
         plt.grid(True)
         plt.show()
 
-def test_gpa_calibration():
-    expt = Experiment(init_gpa=True)
+def test_gpa_calibration(config: MarcosConfig):
+    expt = Experiment(config=config, init_gpa=True)
 
     # test calibration on GPA-FHDO capable of driving a full current load
     # if false, just test over a narrow range
@@ -644,8 +655,8 @@ def test_gpa_calibration():
         expt.gradb.calibrate(channels=[0], max_current=0.05, num_calibration_points=30, averages=5, settle_time=0.005, poly_degree=2)
         expt.gradb.calibrate(channels=[0], max_current=0.05, num_calibration_points=30, averages=1, test_cal=True)
 
-def test_lo_change():
-    expt = Experiment(auto_leds=False)
+def test_lo_change(config: MarcosConfig):
+    expt = Experiment(config=config, auto_leds=False)
     expt.add_flodict({'tx0': ( np.array([1]), np.array([0.5]) )})
     expt.compile()
     expt.set_lo_freq(2)
@@ -655,8 +666,11 @@ def test_lo_change():
 
 if __name__ == "__main__":
     print("No tests are run.")
+    # Default: localhost simulator, OCRA1 grad board. Edit for real hardware.
+    _cfg = MarcosConfig(ip_address="localhost", grad_board=GradBoard.OCRA1)
     if False:
-        test_rx_scaling(lo_freq=0.5,
+        test_rx_scaling(_cfg,
+                        lo_freq=0.5,
                         rf_amp=1,
                         rf_steps=False,
                         rx_time=300,
@@ -670,7 +684,7 @@ if __name__ == "__main__":
                         plot_rx=False)
 
     if False:
-        test_gpa_calibration()
+        test_gpa_calibration(_cfg)
 
     if False:
-        test_lo_change()
+        test_lo_change(_cfg)

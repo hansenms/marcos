@@ -3,7 +3,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import experiment as ex
-from local_config import grad_board
+from marcos_config import MarcosConfig, GradBoard
 
 import pdb
 st = pdb.set_trace
@@ -34,7 +34,7 @@ def trap_cent(centre_t, plateau_a, trap_t, ramp_t, ramp_pts, base_a=0):
     t, a = trapezoid(plateau_a, trap_t, ramp_t, ramp_pts, False, base_a)
     return t + centre_t - (trap_t + ramp_t)/2, a
 
-def grad_echo(trs=21, plot_rx=False, init_gpa=False, plot_sequence=False,
+def grad_echo(config, trs=21, plot_rx=False, init_gpa=False, plot_sequence=False,
               dbg_sc=0.5, # set to 0 to avoid 2nd RF debugging pulse, otherwise amp between 0 or 1
               lo_freq=0.1, # MHz
               rf_amp=1, # 1 = full-scale
@@ -100,7 +100,7 @@ def grad_echo(trs=21, plot_rx=False, init_gpa=False, plot_sequence=False,
 
         return value_dict
 
-    expt = ex.Experiment(lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
+    expt = ex.Experiment(config=config, lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
     # gpa_fhdo_offset_time in microseconds; offset between channels to
     # avoid parallel updates (default update rate is 0.2 Msps, so
     # 1/0.2 = 5us, 5 / 3.1 gives the offset between channels; extra
@@ -126,7 +126,7 @@ def grad_echo(trs=21, plot_rx=False, init_gpa=False, plot_sequence=False,
         plt.plot( rxd['rx1'].imag )
         plt.show()
 
-def turbo_spin_echo(plot_rx=False, init_gpa=False, plot_sequence=False,
+def turbo_spin_echo(config, plot_rx=False, init_gpa=False, plot_sequence=False,
                     dbg_sc=0.5, # set to 0 to avoid RF debugging pulses in each RX window, otherwise amp between 0 or 1
                     lo_freq=0.2, # MHz
                     rf_amp=1, # 1 = full-scale
@@ -244,7 +244,7 @@ def turbo_spin_echo(plot_rx=False, init_gpa=False, plot_sequence=False,
 
     tr_total_time = echo_duration * (echos_per_tr + 1) + tr_pause_duration
 
-    expt = ex.Experiment(lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
+    expt = ex.Experiment(config=config, lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
     # gpa_fhdo_offset_time in microseconds; offset between channels to
     # avoid parallel updates (default update rate is 0.2 Msps, so
     # 1/0.2 = 5us, 5 / 3.1 gives the offset between channels; extra
@@ -294,7 +294,7 @@ def turbo_spin_echo(plot_rx=False, init_gpa=False, plot_sequence=False,
         plt.plot( rxd['rx1'].imag )
         plt.show()
 
-def radial(trs=36, plot_rx=False, init_gpa=False, plot_sequence=False):
+def radial(config, trs=36, plot_rx=False, init_gpa=False, plot_sequence=False):
     ## All times are relative to a single TR, starting at time 0
     lo_freq = 0.2 # MHz
     rf_amp = 0.5 # 1 = full-scale
@@ -343,7 +343,7 @@ def radial(trs=36, plot_rx=False, init_gpa=False, plot_sequence=False):
 
         return value_dict
 
-    expt = ex.Experiment(lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
+    expt = ex.Experiment(config=config, lo_freq=lo_freq, rx_t=rx_period, init_gpa=init_gpa, gpa_fhdo_offset_time=(1 / 0.2 / 3.1))
     # gpa_fhdo_offset_time in microseconds; offset between channels to
     # avoid parallel updates (default update rate is 0.2 Msps, so
     # 1/0.2 = 5us, 5 / 3.1 gives the offset between channels; extra
@@ -370,12 +370,14 @@ def radial(trs=36, plot_rx=False, init_gpa=False, plot_sequence=False):
         plt.show()
 
 if __name__ == "__main__":
+    # Default: localhost simulator, OCRA1 grad board. Edit for real hardware.
+    _cfg = MarcosConfig(ip_address="localhost", grad_board=GradBoard.OCRA1)
     # import cProfile
     # cProfile.run('test_grad_echo_loop()')
     # for k in range(100):
-    # grad_echo(lo_freq=1, trs=1, plot_rx=True, init_gpa=True, dbg_sc=1)
-    radial(trs=100, init_gpa=True, plot_rx=True)
-    # turbo_spin_echo(trs=2, echos_per_tr=4, plot_sequence=False, tr_pause_duration=100000)
+    # grad_echo(_cfg, lo_freq=1, trs=1, plot_rx=True, init_gpa=True, dbg_sc=1)
+    radial(_cfg, trs=100, init_gpa=True, plot_rx=True)
+    # turbo_spin_echo(_cfg, trs=2, echos_per_tr=4, plot_sequence=False, tr_pause_duration=100000)
 
     if False:
         # Stress test: run lots of sequences on the server - should
@@ -384,7 +386,8 @@ if __name__ == "__main__":
         while k < 100000:
             k += 1
             print("TSE, trial {:d}".format(k))
-            turbo_spin_echo(lo_freq=0.2,
+            turbo_spin_echo(_cfg,
+                            lo_freq=0.2,
                             trs=2, echos_per_tr=6,
                             rf_amp=0.7,
                             echo_duration=1000,

@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 # Basic script to plot the CSV that marga_sim produces, so that you can visualise the expected pulse sequence from the hardware.
 
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
-import sys, pdb
-from local_config import fpga_clk_freq_MHz
+import pdb
 st = pdb.set_trace
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python {:s} <csv_file.csv>".format(sys.argv[0]) )
-        print("\t Example: python {:s} /tmp/marga_sim.csv".format(sys.argv[0]) )
-        exit()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv_file", help="Path to the marga_sim CSV file to plot.")
+    parser.add_argument("--fpga-clk-mhz", type=float, default=122.88,
+                        help="FPGA clock frequency in MHz (default: 122.88).")
+    args = parser.parse_args()
 
-    # data = np.genfromtxt(sys.argv[1],
+    fpga_clk_freq_MHz = args.fpga_clk_mhz
+
+    # data = np.genfromtxt(args.csv_file,
     #                      dtype=None,
     #                      comments='#',
     #                      delimiter=',',
@@ -21,7 +24,7 @@ if __name__ == "__main__":
     #                      usecols=(0,1),
     #                      names=True)
 
-    data = np.loadtxt(sys.argv[1], skiprows=2, delimiter=',')
+    data = np.loadtxt(args.csv_file, skiprows=2, delimiter=',')
     data[1:, 0] = data[1:, 0] - data[1, 0] + 1 # remove dead time in the beginning taken up by simulated memory writes
 
     time_us = data[:,0]/fpga_clk_freq_MHz

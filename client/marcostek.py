@@ -6,6 +6,7 @@
 
 import numpy as np
 import experiment as exp
+from test_base import TEST_CONFIG
 
 class Marcostek:
     """Provides a simple API to interact with the Experiment class, with
@@ -196,7 +197,8 @@ class Marcostek:
         self._global_time += duration + rx_gate_overhead
 
 def test_marcostek():
-    expt = exp.Experiment(lo_freq=5, # MHz
+    expt = exp.Experiment(config=TEST_CONFIG,
+                          lo_freq=5, # MHz
                           rx_t=1.5) # us sampling rate)
     f = Marcostek(expt)
 

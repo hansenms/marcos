@@ -188,7 +188,7 @@ class ModelTest(unittest.TestCase):
     def test_fhd_single(self):
         """Single state change on GPA-FHDO x gradient output, default SPI
         clock divisor; simultaneous change on TX0i"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         refl, siml = compare_csv("test_fhd_single", self.s, self.p, **fhd_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -196,21 +196,21 @@ class ModelTest(unittest.TestCase):
     def test_fhd_series(self):
         """Series of state changes on GPA-FHDO x gradient output, default SPI
         clock divisor """
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         refl, siml = compare_csv("test_fhd_series", self.s, self.p, **fhd_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
 
     def test_fhd_multiple(self):
         """A few state changes on GPA-FHDO gradient outputs, default SPI clock divisor"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         refl, siml = compare_csv("test_fhd_multiple", self.s, self.p, **fhd_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
 
     def test_fhd_many(self):
         """Many state changes on GPA-FHDO gradient outputs, default SPI clock divisor - simultaneous with similar TX changes"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         refl, siml = compare_csv("test_fhd_many", self.s, self.p, **fhd_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -220,7 +220,7 @@ class ModelTest(unittest.TestCase):
         divisor - too fast for the divider, second state change won't
         be applied and server should notice the error
         """
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
 
         # Run twice, to catch two different warnings (I couldn't find a more straightforward way to do this)
         with self.assertWarns( RuntimeWarning, msg="expected gpa-fhdo error not observed") as cmr:
@@ -243,9 +243,9 @@ class ModelTest(unittest.TestCase):
         run, even though the first run leaves fhdo_en=1 in the hardware
         state.
         """
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         d = {'grad_vx': (np.array([10, 30]), np.array([-1.0, 1.0]))}
-        e = exp.Experiment(prev_socket=self.s, seq_dict=d,
+        e = exp.Experiment(config=default_config(), prev_socket=self.s, seq_dict=d,
                            rx_t=0.5, auto_leds=False, assert_errors=False)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -270,10 +270,10 @@ class ModelTest(unittest.TestCase):
         spurious initial_bufs errors; genuine in-sequence SPI collisions
         must still be reported.
         """
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         # First run: normal sequence, leaves fhdo_en=1 in simulation state
         d_ok = {'grad_vx': (np.array([10, 30]), np.array([-1.0, 1.0]))}
-        e_ok = exp.Experiment(prev_socket=self.s, seq_dict=d_ok,
+        e_ok = exp.Experiment(config=default_config(), prev_socket=self.s, seq_dict=d_ok,
                               rx_t=0.5, auto_leds=False, assert_errors=False)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -282,7 +282,7 @@ class ModelTest(unittest.TestCase):
         # Use sc.command directly to avoid compare_csv's 1-second proc.wait limit.
         source_csv = os.path.join("csvs", "test_fhd_too_fast.csv")
         with self.assertWarns(mc.MarGradWarning) as cmg:
-            lc = mc.csv2bin(source_csv, quick_start=False,
+            lc = mc.csv2bin(source_csv, GradBoard.GPA_FHDO, quick_start=False,
                             initial_bufs=fhd_config['initial_bufs'],
                             latencies=fhd_config['latencies'])
         self.assertEqual(str(cmg.warning),
@@ -302,7 +302,7 @@ class ModelTest(unittest.TestCase):
         """Single state change on ocra1 x gradient output, default SPI clock
         divisor; simultaneous change on TX0i
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_single", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -311,7 +311,7 @@ class ModelTest(unittest.TestCase):
         """Series of state changes on ocra1 x gradient output, default SPI
         clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_series", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -320,7 +320,7 @@ class ModelTest(unittest.TestCase):
         """Two sets of simultaneous state changes on ocra1 gradient outputs,
         default SPI clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_two", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -329,7 +329,7 @@ class ModelTest(unittest.TestCase):
         """One set of simultaneous identical state changes on ocra1 gradient
         outputs, then a single change later; default SPI clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_two_same", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -338,7 +338,7 @@ class ModelTest(unittest.TestCase):
         """Four simultaneous state changes on ocra1 gradient outputs, default
         SPI clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_four", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -348,7 +348,7 @@ class ModelTest(unittest.TestCase):
         outputs, with MSBs and LSBs kept similar in a pattern to test
         a bug; default SPI clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_series_same", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -358,7 +358,7 @@ class ModelTest(unittest.TestCase):
         """Multiple simultaneous state changes on ocra1 gradient outputs, default
         SPI clock divisor
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_csv("test_oc1_many", self.s, self.p, **oc1_config)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -368,7 +368,7 @@ class ModelTest(unittest.TestCase):
         divisor - too fast for the divider, second state change won't
         be applied and server should notice the error
         """
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
 
         # Run twice, to catch two different warnings (I couldn't find a more straightforward way to do this)
         with self.assertWarns( RuntimeWarning, msg="expected ocra1 error not observed") as cmr:
@@ -445,7 +445,7 @@ class ModelTest(unittest.TestCase):
 
     def test_fhd_many_dict(self):
         """Many state changes on GPA-FHDO gradient outputs, default SPI clock divisor - simultaneous with similar TX changes. Dict version"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         d = {'tx0_i': (np.array([600, 1800]), np.array([1, 65532])),
              'tx0_q': (np.array([900, 2100]), np.array([2, 65533])),
              'tx1_i': (np.array([1200, 2400]), np.array([3, 65534])),
@@ -460,7 +460,7 @@ class ModelTest(unittest.TestCase):
 
     def test_oc1_many_dict(self):
         """Many state changes on OCRA1 gradient outputs, default SPI clock divisor - simultaneous with similar TX changes. Dict version"""
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         d = {'tx0_i': (np.array([600, 900, 1200, 1500, 1800, 2100, 2400, 2700]),
                           np.array([1, 5, 9, 13, 65535, 65534, 10000, 20000])),
              'tx0_q': (np.array([600, 1200, 1500, 1800, 2100, 2400, 2700]),
@@ -485,7 +485,7 @@ class ModelTest(unittest.TestCase):
 
     def test_oc1_two_dict(self):
         """Many state changes on OCRA1 gradient outputs, default SPI clock divisor - attempt to probe dict sorting bug."""
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         d = {'ocra1_vx': (np.array([600, 900]), np.array([0x10001, 0x20002])),
              'ocra1_vy': (np.array([600]), np.array([0x10001]))}
         refl, siml = compare_dict(d, "test_oc1_two_dict", self.s, self.p, **oc1_config)
@@ -494,7 +494,7 @@ class ModelTest(unittest.TestCase):
 
     def test_single_expt(self):
         """ Basic state change on a single buffer. Experiment version"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         d = {'tx0_i': (np.array([1]), np.array([0.5]))}
         expt_args = {'rx_t': 2, 'auto_leds': False}
         refl, siml = compare_expt_dict(d, "test_single_expt", self.s, self.p, **expt_args)
@@ -502,7 +502,7 @@ class ModelTest(unittest.TestCase):
 
         # test for the other grad board
         self.tearDown(); self.setUp()
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_expt_dict(d, "test_single_expt", self.s, self.p, **expt_args)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -511,12 +511,12 @@ class ModelTest(unittest.TestCase):
         """ State change on four buffers in parallel. Experiment version using complex inputs"""
         d = {'tx0': (np.array([1]), np.array([0.5+0.2j])), 'tx1': (np.array([1]), np.array([-0.3+1j]))}
         expt_args = {'rx_t': 2, 'auto_leds': False}
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         refl, siml = compare_expt_dict(d, "test_four_par_expt_iq", self.s, self.p, **expt_args)
         self.assertEqual(refl, siml)
 
         self.tearDown(); self.setUp()
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         refl, siml = compare_expt_dict(d, "test_four_par_expt_iq", self.s, self.p, **expt_args)
         restore_grad_board()
         self.assertEqual(refl, siml)
@@ -539,7 +539,7 @@ class ModelTest(unittest.TestCase):
              'rx1_en': (np.array([8,14,  33,45,  83,95]), np.array([1,0, 1,0, 1,0])),
              }
 
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         expt_args = {'rx_t': 0.5, 'auto_leds': False}
         refl, siml = compare_expt_dict(d, "test_uneven_sparse_expt_fhd", self.s, self.p, **expt_args)
         restore_grad_board()
@@ -562,7 +562,7 @@ class ModelTest(unittest.TestCase):
              'rx1_en': (np.array([8,14,  33,45,  83,95]), np.array([1,0, 1,0, 1,0])),
              }
 
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         expt_args = {'rx_t': 0.5, 'auto_leds': False}
         refl, siml = compare_expt_dict(d, "test_uneven_sparse_expt_oc1", self.s, self.p, **expt_args)
         restore_grad_board()
@@ -571,7 +571,7 @@ class ModelTest(unittest.TestCase):
     def test_cic_shift_expt(self):
         """ Test the experiment code to program the open-source (non-Xilinx) variant of the CIC filter """
         # d = {'tx0': ( np.array([10, 15]), np.array([0.5, 0]) )}
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         expt_args = {'rx_t': 0.5, 'set_cic_shift': True, 'auto_leds': False}
         refl, siml = compare_expt_dict({}, "test_cic_shift_expt", self.s, self.p, **expt_args)
         restore_grad_board()
@@ -579,7 +579,7 @@ class ModelTest(unittest.TestCase):
 
     def test_init_grad_expt_fhd(self):
         """ Test whether GPA-FHDO gradient events happening at time = 0 cause errors -- they should not if there's a sufficient initial wait"""
-        set_grad_board("gpa-fhdo")
+        set_grad_board(GradBoard.GPA_FHDO)
         expt_args = {'rx_t': 0.5, 'grad_max_update_rate': 0.1, 'auto_leds': False} # deliberately slow update rate
         d = {'grad_vx': (np.array([0, 5]), np.array([0.5, 0]))}
         refl, siml = compare_expt_dict(d, "test_init_grad_expt_fhd", self.s, self.p, **expt_args)
@@ -588,7 +588,7 @@ class ModelTest(unittest.TestCase):
 
     def test_init_grad_expt_oc1(self):
         """ Test whether OCRA1 gradient events happening at time = 0 cause errors -- they should not if there's a sufficient initial wait."""
-        set_grad_board("ocra1")
+        set_grad_board(GradBoard.OCRA1)
         expt_args = {'rx_t': 0.5, 'grad_max_update_rate': 0.1, 'auto_leds': False} # deliberately slow update rate
         d = {'grad_vx': (np.array([0, 20]), np.array([0.5, 0])) }
         refl, siml = compare_expt_dict(d, "test_init_grad_expt_oc1", self.s, self.p, **expt_args)

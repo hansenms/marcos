@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 import pdb, sys
 import experiment as ex
 from pulseq_assembler import PSAssembler
+from test_base import TEST_CONFIG
 st = pdb.set_trace
 
 if __name__ == "__main__":
@@ -59,7 +60,8 @@ if __name__ == "__main__":
                      addresses_per_grad_sample=3)
     tx_arr, grad_arr, cb, params = ps.assemble('../ocra-pulseq/test_files/test_loopback.seq', byte_format=False)
     
-    exp = ex.Experiment(samples=params['readout_number'], # TODO: get information from PSAssembler
+    exp = ex.Experiment(config=TEST_CONFIG,
+                        samples=params['readout_number'], # TODO: get information from PSAssembler
                         lo_freq=lo_freq,
                         tx_t=tx_t,
                         rx_t=params['rx_t'],

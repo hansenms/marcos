@@ -42,12 +42,15 @@ import numpy as np
 from numpy.polynomial import Polynomial
 import time, warnings
 import matplotlib.pyplot as plt
-import local_config as lc
 
 import pdb
 st = pdb.set_trace
 
-grad_clk_t = 1/lc.fpga_clk_freq_MHz # ~8.14ns period for RP-122
+
+def _grad_clk_period_us(fpga_clk_freq_MHz):
+    """Gradient clock period, in microseconds (~8.14ns for a 122.88 MHz RP-122)."""
+    return 1 / fpga_clk_freq_MHz
+
 
 class OCRA1:
     # Per-channel 32-bit direct-write words that park the OCRA1 DAC
@@ -67,9 +70,14 @@ class OCRA1:
 
     def __init__(self,
                  server_command_f,
-                 max_update_rate=0.1):
-        """ max_update_rate is in MSPS for updates on a single channel; used to choose the SPI clock divider """
+                 max_update_rate=0.1,
+                 fpga_clk_freq_MHz=122.88):
+        """ max_update_rate is in MSPS for updates on a single channel; used to choose the SPI clock divider
 
+        fpga_clk_freq_MHz: FPGA clock frequency in MHz; used to compute the gradient clock period.
+        """
+
+        grad_clk_t = _grad_clk_period_us(fpga_clk_freq_MHz)
         spi_cycles_per_tx = 30 # actually 24, but including some overhead
         self.spi_div = int(np.floor(1 / (spi_cycles_per_tx * max_update_rate * grad_clk_t))) - 1
         if self.spi_div > 63:
@@ -194,8 +202,16 @@ class GPAFHDO:
 
     def __init__(self,
                  server_command_f,
-                 max_update_rate=0.1):
-        """ max_update_rate is in MSPS for updates on a single channel; used to choose the SPI clock divider """
+                 max_update_rate=0.1,
+                 fpga_clk_freq_MHz=122.88,
+                 gpa_current_per_volt=2.5):
+        """ max_update_rate is in MSPS for updates on a single channel; used to choose the SPI clock divider
+
+        fpga_clk_freq_MHz: FPGA clock frequency in MHz; used to compute the gradient clock period.
+
+        gpa_current_per_volt: GPA-FHDO calibration constant (amperes per volt at the DAC output).
+        """
+        grad_clk_t = _grad_clk_period_us(fpga_clk_freq_MHz)
         fhdo_max_update_rate = max_update_rate * 4 # single-channel serial, so needs to be faster
 
         spi_cycles_per_tx = 30 # actually 24, but including some overhead
@@ -212,11 +228,7 @@ class GPAFHDO:
         self.grad_channels = 4
         self.grad_col_base = 5 # marcompile.col2buf columns 5..8 are gpa-fhdo ch 0..3
 
-        # try to get from local_config.py
-        try:
-            self.gpa_current_per_volt = lc.gpa_fhdo_current_per_volt
-        except AttributeError:
-            self.gpa_current_per_volt = 2.5 # if it doesn't match your grad board, add to your local_config.py
+        self.gpa_current_per_volt = gpa_current_per_volt
 
         # initialize gpa fhdo calibration with ideal values
         # self.dac_values = np.array([0x7000, 0x8000, 0x9000])

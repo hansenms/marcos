@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 import pdb
 import experiment as ex
 from pulseq_assembler import PSAssembler
+from test_base import TEST_CONFIG
 st = pdb.set_trace
 
 if __name__ == "__main__":
@@ -49,7 +50,8 @@ if __name__ == "__main__":
     if 'rx_t' not in params:
         params['rx_t'] = rx_t
     
-    exp = ex.Experiment(samples=params['readout_number'], 
+    exp = ex.Experiment(config=TEST_CONFIG,
+        samples=params['readout_number'], 
         lo_freq=lo_freq,
         tx_t=tx_t,
 		rx_t=params['rx_t'],

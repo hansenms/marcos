@@ -2,6 +2,7 @@
 #
 # Base definitions and functions used for marga testing/simulation
 
+import dataclasses
 import sys, os, subprocess, warnings, socket, unittest, time
 import numpy as np
 import matplotlib.pyplot as plt
@@ -10,11 +11,25 @@ import server_comms as sc
 
 import marcompile as mc
 import experiment as exp
+from marcos_config import MarcosConfig, GradBoard
 
 import pdb
 st = pdb.set_trace
-ip_address = "localhost"
-port = 11111
+
+# Shared MarcosConfig for the marcos_client test scripts (test_marga.py,
+# test_server.py, test_long_sequence.py, test_noise.py, and this file's
+# simulator suite consumed by test_marga_model.py).
+#
+# The default targets the localhost marga simulator with an OCRA1 gradient
+# board. To run the tests against real hardware, edit these values (e.g.
+# ip_address="192.168.1.189", grad_board=GradBoard.GPA_FHDO).
+TEST_CONFIG = MarcosConfig(
+    ip_address="localhost",
+    grad_board=GradBoard.OCRA1,
+)
+
+ip_address = TEST_CONFIG.ip_address
+port = TEST_CONFIG.port
 
 # simulation configuration
 marga_sim_path = os.path.join("..", "marga")
@@ -61,31 +76,56 @@ oc1_config = {
         0, 0 # gates and LEDs, RX config
     ], dtype=np.uint16)}
 
-gb_orig = None
-gb_changed = False
+# Default gradient board for simulator tests. Mirrors ``TEST_CONFIG.grad_board``
+# so that ``default_config()`` and the compare_* helpers agree with the shared
+# ``TEST_CONFIG`` unless a test explicitly overrides via ``set_grad_board`` or
+# the ``grad_board`` kwarg on the helpers below.
+current_grad_board = TEST_CONFIG.grad_board
+
+_gb_orig = None
+_gb_changed = False
+
 
 def set_grad_board(gb):
-    global gb_orig, gb_changed
-    if not gb_changed:
-        gb_orig = mc.grad_board
-    mc.grad_board = gb
-    exp.grad_board = gb
-    gb_changed = True
+    """Temporarily set the default grad_board used by compare_* helpers.
+
+    Preserves the previous value so restore_grad_board() can undo the change.
+    """
+    global _gb_orig, _gb_changed, current_grad_board
+    if not _gb_changed:
+        _gb_orig = current_grad_board
+    current_grad_board = gb
+    _gb_changed = True
+
 
 def restore_grad_board():
-    global gb_orig, gb_changed
-    mc.grad_board = gb_orig
-    exp.grad_board = gb_orig
-    gb_changed = False
+    """Restore the default grad_board saved by the last set_grad_board call."""
+    global _gb_changed, current_grad_board
+    if _gb_changed:
+        current_grad_board = _gb_orig
+        _gb_changed = False
+
+
+# Default MarcosConfig for simulator tests. Derived from ``TEST_CONFIG``
+# but with the grad_board swapped for the currently-selected one (via
+# ``set_grad_board``). Individual tests can override via the ``grad_board``
+# argument on compare_* helpers.
+def default_config(grad_board=None):
+    return dataclasses.replace(
+        TEST_CONFIG,
+        grad_board=grad_board or current_grad_board,
+    )
 
 def compare_csv(fname, sock, proc,
                  initial_bufs=np.zeros(mc.MARGA_BUFS, dtype=np.uint16),
                  latencies=np.zeros(mc.MARGA_BUFS, dtype=np.uint32),
-                 self_ref=True # use the CSV source file as the reference file to compare the output with
+                 self_ref=True, # use the CSV source file as the reference file to compare the output with
+                 grad_board=None,
                  ):
 
+    board = grad_board or current_grad_board
     source_csv = os.path.join("csvs", fname + ".csv")
-    lc = mc.csv2bin(source_csv,
+    lc = mc.csv2bin(source_csv, board,
                     quick_start=False, initial_bufs=initial_bufs, latencies=latencies)
     data = np.array(lc, dtype=np.uint32)
 
@@ -117,10 +157,12 @@ def compare_csv(fname, sock, proc,
 def compare_dict(source_dict, ref_fname, sock, proc,
                  initial_bufs=np.zeros(mc.MARGA_BUFS, dtype=np.uint16),
                  latencies=np.zeros(mc.MARGA_BUFS, dtype=np.uint32),
-                 ignore_start_delay=True
+                 ignore_start_delay=True,
+                 grad_board=None,
                  ):
 
-    lc = mc.dict2bin(source_dict, initial_bufs=initial_bufs, latencies=latencies)
+    board = grad_board or current_grad_board
+    lc = mc.dict2bin(source_dict, board, initial_bufs=initial_bufs, latencies=latencies)
     data = np.array(lc, dtype=np.uint32)
 
     # run simulation
@@ -165,15 +207,20 @@ def compare_expt_dict(source_dict, ref_fname, sock, proc,
                       # latencies=np.zeros(mc.MARGA_BUFS, dtype=np.uint32),
                       ignore_start_delay=True,
                       run_fn=expt_run,
+                      grad_board=None,
                       **kwargs):
     """Arguments the same as for compare_dict(), except that the source
     dictionary is in floating-point units, and the kwargs are passed
     to the Experiment class constructor. Note that the initial_bufs
     and latencies are supplied to the Experiment class from the
     classes in grad_board.py.
+
+    grad_board: overrides the module-level ``current_grad_board`` when
+    building the localhost MarcosConfig for the Experiment.
     """
 
-    e = exp.Experiment(prev_socket=sock, seq_dict=source_dict, **kwargs)
+    config = default_config(grad_board)
+    e = exp.Experiment(config=config, prev_socket=sock, seq_dict=source_dict, **kwargs)
 
     # run simulation
     rx_data, msgs = run_fn(e)

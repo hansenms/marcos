@@ -6,14 +6,22 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 import socket, time
-from local_config import ip_address, port, grad_board, fpga_clk_freq_MHz
 from server_comms import *
 
 from marmachine import *
 import marcompile as fc
+from test_base import TEST_CONFIG as _cfg
 
 import pdb
 st = pdb.set_trace
+
+# Bare-name aliases so the functions below can reference config fields directly.
+# Edit ``TEST_CONFIG`` in test_base.py to change the values (e.g. point at real
+# hardware).
+ip_address = _cfg.ip_address
+port = _cfg.port
+fpga_clk_freq_MHz = _cfg.fpga_clk_freq_MHz
+grad_board = _cfg.grad_board
 
 def get_exec_state(socket, display=True):
     reply, status = command({'regstatus': 0}, socket, print_infos=True)
@@ -93,7 +101,7 @@ def leds():
 
 def marcompile_test():
 
-    lc = fc.csv2bin("/tmp/mar_test1.csv")
+    lc = fc.csv2bin("/tmp/mar_test1.csv", grad_board)
     lc.append(insta(IFINISH, 0))
     raw_data = np.array(lc, dtype=np.uint32)
     print(raw_data.size)

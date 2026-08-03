@@ -14,7 +14,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import experiment as ex
-from local_config import grad_board
+from test_base import TEST_CONFIG
 
 import pdb
 st = pdb.set_trace
@@ -31,9 +31,9 @@ rf_start_delay = 100 # us
 rf_amp = 0.4
 rf_length = 200 # us
 
-def long_loopback(rf_interval=1000000, trs=20):
+def long_loopback(config, rf_interval=1000000, trs=20):
 
-    expt = ex.Experiment(lo_freq=lo_freq, rx_t=rx_period, halt_and_reset=True)
+    expt = ex.Experiment(config=config, lo_freq=lo_freq, rx_t=rx_period, halt_and_reset=True)
 
     for k in range(trs):
         rf_t = rf_start_delay + k*rf_interval + np.array([0, rf_length])
@@ -50,4 +50,4 @@ def long_loopback(rf_interval=1000000, trs=20):
     expt._s.close() # close socket on client
 
 if __name__ == "__main__":
-    long_loopback(1000000, 255) #
+    long_loopback(TEST_CONFIG, 1000000, 255) #

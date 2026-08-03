@@ -11,10 +11,19 @@ import warnings
 import pdb
 st = pdb.set_trace
 
-from local_config import ip_address, port, fpga_clk_freq_MHz, grad_board
+from marcos_config import GradBoard
 from server_comms import *
 import server_ops as ops
 import grad_board as gb
+from test_base import TEST_CONFIG as _cfg
+
+# Bare-name aliases so the TestCase methods below can reference config fields
+# directly. Edit ``TEST_CONFIG`` in test_base.py to change the values (e.g.
+# point at real hardware).
+ip_address = _cfg.ip_address
+port = _cfg.port
+fpga_clk_freq_MHz = _cfg.fpga_clk_freq_MHz
+grad_board = _cfg.grad_board
 
 class ServerTest(unittest.TestCase):
     # @classmethod
@@ -248,7 +257,7 @@ class ServerTest(unittest.TestCase):
                                       ]})
                           )
 
-    @unittest.skipUnless(grad_board == "gpa-fhdo", "requires GPA-FHDO board")
+    @unittest.skipUnless(grad_board == GradBoard.GPA_FHDO, "requires GPA-FHDO board")
     def test_grad_adc(self):
         print_adc_reads = False
         # initialise SPI

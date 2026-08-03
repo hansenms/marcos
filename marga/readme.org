@@ -53,8 +53,9 @@
    fallocate -l 516KiB /tmp/marcos_server_mem # temporary file to simulate hardware memory space
    ./marga_sim csv & # assuming you want CSV output
    cd ../../marcos_client
-   cp local_config.py.example local_config.py
-   # edit local_config.py to suit your setup, i.e. using localhost
+   # test_marga_model.py reads TEST_CONFIG at the top of test_base.py
+   # (localhost + GradBoard.OCRA1 by default); edit that constant if you
+   # need to point at real hardware or use the GPA-FHDO board.
    python test_marga_model.py # all unit tests should pass
    #+end_src
 

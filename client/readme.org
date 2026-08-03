@@ -4,21 +4,40 @@
 
 Python-based MaRCoS GUI and associated tests.
 
-See the [[https://github.com/vnegnev/marcos_extras/wiki][MaRCoS wiki]] for info; specifically the [[https://github.com/vnegnev/marcos_extras/wiki/using_marcos][Using MaRCoS]] and the [[https://github.com/vnegnev/marcos_extras/wiki/marcos_internals][MaRCoS internals]] pages.
+See the [[https://github.com/vnegnev/marcos_extras/wiki][MaRCoS wiki]] for info;
+ specifically the [[https://github.com/vnegnev/marcos_extras/wiki/using_marcos][Using MaRCoS]] and the [[https://github.com/vnegnev/marcos_extras/wiki/marcos_internals][MaRCoS internals]] pages.
 
 * Setup guide
 
   - Install =msgpack= for Python manually or via the package manager of your choice.
 
-  - Clone the repo and copy =local_config.py.example= to =local_config.py=.
+  - Import =experiment.py= in your higher-level MRI scripts and construct a
+    =MarcosConfig= with your Red Pitaya's IP and gradient board:
 
-  - Edit =local_config.py= to suit your network and hardware setup.
+    #+begin_src python
+    from marcos_config import MarcosConfig, GradBoard
+    from experiment import Experiment
 
-  - Run =test_server.py= and make sure no errors are returned.
+    config = MarcosConfig(
+        ip_address="192.168.1.189",   # or "localhost" for the simulator
+        grad_board=GradBoard.OCRA1,   # or GradBoard.GPA_FHDO
+    )
+    expt = Experiment(config=config, lo_freq=2.0)
+    #+end_src
 
-  - Run =test_noise.py= to generate some simple pulses and view their properties on an oscilloscope.
+    The dataclass is inert -- consumers are free to build one from a TOML file,
+    CLI args, hardcoded values, environment variables, or any other source.
 
-  - Import experiment.py in your higher-level MRI scripts.
+  - The test scripts (=test_marga.py=, =test_server.py=, =test_long_sequence.py=,
+    =test_noise.py=, =test_marga_model.py=) all read the shared =TEST_CONFIG=
+    defined at the top of =test_base.py=. Edit that constant to point at real
+    hardware; the default targets the localhost simulator with =GradBoard.OCRA1=.
+
+  - Run =test_server.py= against a live server (or =test_marga_model.py= against
+    the =marga_sim= simulator) and make sure no errors are returned.
+
+  - Run =test_noise.py= to generate some simple pulses and view their properties
+    on an oscilloscope.
 
 * File description
 
@@ -28,7 +47,7 @@ See the [[https://github.com/vnegnev/marcos_extras/wiki][MaRCoS wiki]] for info;
 
   examples.py : examples of how to use experiment.py and other libraries [WIP]
 
-  local_config.py.example : template file for local configuration; create a copy and name it local_config.py to configure your local setup
+  marcos_config.py : =MarcosConfig= dataclass; the explicit-configuration
 
   server_comms.py : low-level communication library for the MaRCoS server; use if you wish to write your own API
 
