@@ -1,0 +1,78 @@
+{
+  "name": "marcos",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".",
+    "args": {
+      "PIXI_VERSION": "0.74.0"
+    }
+  },
+
+  "runArgs": ["--network=host"],
+
+  "features": {
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
+  "mounts": [
+    "source=${localWorkspaceFolderBasename}-pixi,target=${containerWorkspaceFolder}/.pixi,type=volume"
+  ],
+
+  "postCreateCommand": ".devcontainer/post-create.sh",
+  "postStartCommand": ".devcontainer/post-start.sh",
+
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "editor.formatOnType": true,
+        "editor.formatOnSave": true,
+        "files.trimFinalNewlines": true,
+        "files.trimTrailingWhitespace": true,
+        "files.insertFinalNewline": true,
+        "files.exclude": {
+          "**/__pycache__": true,
+          "**/.pytest_cache": true,
+          ".ruff_cache/": true,
+          ".pixi/": true
+        },
+
+        "[json]": {
+          "editor.defaultFormatter": "esbenp.prettier-vscode"
+        },
+
+        "[jsonc]": {
+          "editor.defaultFormatter": "esbenp.prettier-vscode"
+        },
+
+        "[python]": {
+          "editor.formatOnSave": true
+        },
+
+        "[shellscript]": {
+          "editor.formatOnSave": true,
+          "editor.defaultFormatter": "lumirelle.shell-format-rev"
+        },
+
+        "python.languageServer": "None", // using ty instead
+        "python.terminal.activateEnvironment": false,
+        "python.testing.unittestEnabled": false,
+        "python.testing.pytestEnabled": true,
+        "python.testing.pytestArgs": ["client"],
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.pixi/envs/default/bin/python",
+        "ty.path": ["${containerWorkspaceFolder}/.pixi/envs/default/bin/ty"]
+      },
+
+      "extensions": [
+        "charliermarsh.ruff",
+        "astral-sh.ty",
+        "esbenp.prettier-vscode",
+        "jjjermiah.pixi-vscode",
+        "ms-vscode.cpptools-extension-pack",
+        "sclu1034.justfile",
+        "tamasfe.even-better-toml",
+        "timonwong.shellcheck",
+        "lumirelle.shell-format-rev"
+      ]
+    }
+  }
+}

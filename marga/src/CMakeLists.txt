@@ -20,8 +20,14 @@ if (NOT verilator_FOUND)
   message(FATAL_ERROR "Verilator was not found. Either install it, or set the VERILATOR_ROOT environment variable")
 endif()
 
-set (CMAKE_C_FLAGS "-O3 -g -Wall -Werror -std=c11")
-set (CMAKE_CXX_FLAGS "-O3 -g -Wall -Werror -std=c++17")
+# Prepend our defaults so anything the caller supplied via CFLAGS /
+# CXXFLAGS (or `cmake -DCMAKE_C_FLAGS=...`) is preserved. Needed on
+# Verilator 5.050+ where the FST tracer includes `lz4.h` and links
+# against `-llz4`: the justfile passes `-I$CONDA_PREFIX/include` and
+# `-L$CONDA_PREFIX/lib` for the pixi env's lz4-c, and these must not
+# be trampled here.
+set (CMAKE_C_FLAGS "-O3 -g -Wall -std=c11 ${CMAKE_C_FLAGS}")
+set (CMAKE_CXX_FLAGS "-O3 -g -Wall -std=c++17 ${CMAKE_CXX_FLAGS}")
 
 # # For debugging only
 # set (CMAKE_C_FLAGS "-O0 -g -Wall -std=c11")
@@ -44,11 +50,39 @@ add_compile_definitions(VERILATOR_BUILD)
 add_executable(marga_sim marga_sim_main.cpp marga_model.cpp ${SERVER_SRC})
 target_include_directories(marga_sim PRIVATE ${SERVER_PATH} "./")
 
+# Enforce -Werror only on marga's own source files. Verilator itself
+# adds a handful of its runtime .cpp files (verilated.cpp,
+# verilated_threads.cpp, verilated_fst_c.cpp, Vmarga_model*.cpp, ...) to
+# this target through `verilate()`, and those files aren't -Werror
+# clean under every Verilator/toolchain combo (e.g. -Wunused-variable
+# in 5.046's verilated_fst_c.cpp, -Wbool-operation in 5.048's generated
+# root). Set the flag as a per-source property so the strictness
+# applies to marga_sim_main.cpp, marga_model.cpp and the shared server
+# sources, without breaking on code we don't own.
+set_source_files_properties(
+	marga_sim_main.cpp
+	marga_model.cpp
+	${SERVER_SRC}
+	PROPERTIES COMPILE_OPTIONS "-Werror")
+
+# Verilator's own headers (verilated.h, verilated_funcs.h, ...) trip a
+# handful of warnings under recent gcc/clang that the per-source
+# -Werror above would otherwise escalate whenever one of our sources
+# pulls them in via `#include "verilated.h"`. Treat the Verilator
+# include dir as SYSTEM so those diagnostics are demoted for us, while
+# -Werror stays fully enforced on marga's own code.
+target_include_directories(marga_sim SYSTEM PRIVATE ${VERILATOR_ROOT}/include ${VERILATOR_ROOT}/include/vltstd)
+
 # TODO Verilator CFLAGS
 
 verilate(marga_sim
 	INCLUDE_DIRS "../hdl"
 	VERILATOR_ARGS -Wall -Wno-UNUSED -Wno-PINCONNECTEMPTY -Wno-PINMISSING -Wno-PROCASSINIT --cc -O3 --threads ${VERILATOR_THREADS} --trace-fst --trace-depth 4
-	OPT_SLOW -Wno-bitwise-instead-of-logical -Wno-unused-variable -Wno-unused-but-set-variable
-	OPT_FAST -Wno-bitwise-instead-of-logical -Wno-unused-variable -Wno-unused-but-set-variable
+	# OPT_SLOW / OPT_FAST are compile flags for the Verilator-generated
+	# C++ (Vmarga_model*.cpp). Add `-Wno-error` as a safety net so a
+	# future Verilator release that grows a new warning class we
+	# haven't seen yet doesn't break our build unnecessarily — we don't
+	# own that code, so escalating warnings there just costs us.
+	OPT_SLOW -Wno-error -Wno-bitwise-instead-of-logical -Wno-unused-variable -Wno-unused-but-set-variable
+	OPT_FAST -Wno-error -Wno-bitwise-instead-of-logical -Wno-unused-variable -Wno-unused-but-set-variable
 	SOURCES ../hdl/marga_model.sv)

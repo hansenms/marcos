@@ -8,12 +8,6 @@ jobs:
     name: test_marga_model.py
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        # Login shell so the micromamba env is auto-activated and
-        # VERILATOR_ROOT etc. are exported for every step below.
-        shell: bash -el {0}
-
     env:
       # Force a non-interactive matplotlib backend for CI (no display available).
       MPLBACKEND: Agg
@@ -27,90 +21,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake build-essential psmisc util-linux
+            build-essential psmisc util-linux
 
-      - name: Install Verilator and Python dependencies from conda-forge
-        # conda-forge ships prebuilt Verilator binaries for Linux, so this
-        # takes seconds instead of the several minutes it takes to build
-        # from source. Also sets VERILATOR_ROOT via the env's activation
-        # scripts, which the marga CMakeLists.txt uses in find_package().
-        #
-        # Verilator is pinned to 5.044 (same version monarch's pixi env
-        # resolves to) so that marga/src/CMakeLists.txt stays unchanged:
-        # newer Verilator releases (5.048+) grow warnings in their bundled
-        # runtime headers that the project-wide -Werror in CMakeLists.txt
-        # would otherwise escalate into build errors. zlib is needed by
-        # Verilator's FST tracer (fstapi.h / -lz).
-        #
-        # We also build with zig cc / zig c++ instead of the runner's
-        # default g++, matching monarch (which drives the same build via
-        # just build-marga-sim). zig is clang under the hood, and clang's
-        # default -Wall is a smaller set than gcc's, so Verilator's own
-        # C++ compiles cleanly under -Werror without adding -Wno-*
-        # band-aids. zig ships a hermetic sysroot that doesn't search
-        # CONDA_PREFIX by default, so we plumb the env's include and lib
-        # dirs through CFLAGS/LDFLAGS on the cmake step (needed so
-        # Verilator's FST tracer can find zlib.h / -lz).
-        #
-        # Python and the test-side dependencies live in the same env so
-        # everything sees a consistent toolchain (the login shell above
-        # activates this env for all subsequent steps).
-        uses: mamba-org/setup-micromamba@v2
+      - name: Set up Pixi environment
+        # Install pixi and materialize the environment described by pixi.toml
+        # + pixi.lock. Provides just, verilator, python, cmake, ninja, and
+        # the client-side Python deps (numpy, matplotlib, msgpack-python,
+        # beartype, ...), matching what developers get in the
+        # devcontainer.
+        uses: prefix-dev/setup-pixi@v0.8.14
         with:
-          environment-name: ci
-          create-args: >-
-            python=3.11
-            verilator=5.044
-            zlib
-            zig
-            numpy
-            matplotlib
-            msgpack-python
-            beartype
-          init-shell: bash
-          cache-environment: true
+          pixi-version: v0.74.0
+          cache: true
+          activate-environment: true
 
       - name: Report tool versions
         run: |
+          just --version
           verilator --version
           cmake --version
-          zig version
+          ninja --version
           python --version
 
-      - name: Configure marga_sim (cmake)
-        working-directory: marga
-        run: |
-          mkdir -p build
-          cd build
-          # zig's hermetic sysroot doesn't search $CONDA_PREFIX by
-          # default; expose the micromamba env's headers and libs so
-          # Verilator's FST tracer can find zlib. $CONDA_PREFIX is set
-          # by the login shell activation of the ci env above.
-          export CC="zig cc"
-          export CXX="zig c++"
-          export CFLAGS="-I${CONDA_PREFIX}/include"
-          export CXXFLAGS="-I${CONDA_PREFIX}/include"
-          export LDFLAGS="-L${CONDA_PREFIX}/lib"
-          # VERILATOR_THREADS defaults to 1 in marga/src/CMakeLists.txt
-          # (see the comment there for the rationale).
-          cmake ../src
-
+      # Configures with Ninja + Release + VERILATOR_THREADS=1
       - name: Build marga_sim
-        working-directory: marga/build
-        run: |
-          cmake --build . -j"$(nproc)"
-
-      - name: Allocate simulated hardware memory file
-        run: |
-          fallocate -l 516KiB /tmp/marcos_server_mem
+        run: just build-marga-sim
 
       - name: Run client unit tests against marga_sim
-        working-directory: client
-        run: |
-          # -f/--failfast: stop on the first failing/erroring test so that
-          # /tmp/marga_sim.csv still contains that test's output when we
-          # upload it below.
-          python -m unittest -v -f test_marga_model
+        run: just test-marga-sim -v -f
 
       - name: Print tail of failing test's marga_sim CSV
         if: failure()

@@ -1,0 +1,36 @@
+[workspace]
+name = "marcos"
+description = "MaRCoS: MRI control system"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+python = ">=3.12,<3.15"
+numpy = ">=2.3.3,<3"
+scipy = ">=1.15.0,<2"
+msgpack-python = ">=1.1.2,<2"
+matplotlib = ">=3.10.8,<4"
+beartype = ">=0.22.5,<0.23"
+ruff = ">=0.14.9,<0.15"
+ty = ">=0.0.3,<0.0.4"
+pytest = ">=9.0.1,<10"
+pre-commit = ">=4.0.0,<5"
+just = ">=1.43.0,<2"
+cmake = ">=4.1.2,<5"
+ninja = ">=1.13.2,<2"
+zig = ">=0.15.2,<0.16"
+clang-format = ">=22.1.0,<23"
+# Verilator's runtime C++ (verilated_fst_c.cpp etc.) and its generated
+# model C++ aren't -Werror clean under every gcc/clang version. That's
+# handled structurally in marga/src/CMakeLists.txt (per-source -Werror
+# only on our own files + SYSTEM include for Verilator headers +
+# -Wno-error on OPT_SLOW/OPT_FAST), so we don't need a warning-driven
+# upper bound here.
+verilator = ">=5.44,<6"
+# Required at build time by Verilator 5.050+, which changed its FST
+# tracer to `#include <lz4.h>` and link against lz4 (see
+# verilated_fst_c.cpp / fstcpp_writer.cpp). Harmless for earlier
+# versions that don't use them. See marga/src/CMakeLists.txt for how
+# they're plumbed into the marga_sim build.
+lz4-c = ">=1.10,<2"
+zlib = ">=1.3,<2"
