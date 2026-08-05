@@ -7,11 +7,11 @@ from collections.abc import Iterator
 import numpy as np
 import matplotlib.pyplot as plt
 
-from marcos_config import MarcosConfig, GradBoard
-import grad_board as gb
-import server_comms as sc
-import server_ops as ops
-import marcompile as fc
+from marcos_client.marcos_config import MarcosConfig, GradBoard
+from marcos_client import grad_board as gb
+from marcos_client import server_comms as sc
+from marcos_client import server_ops as ops
+from marcos_client import marcompile as fc
 
 import pdb
 st = pdb.set_trace

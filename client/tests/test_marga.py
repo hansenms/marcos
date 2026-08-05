@@ -6,10 +6,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 import socket, time
-from server_comms import *
+from marcos_client.server_comms import *
 
-from marmachine import *
-import marcompile as fc
+from marcos_client.marmachine import *
+import marcos_client.marcompile as fc
 from test_base import TEST_CONFIG as _cfg
 
 import pdb

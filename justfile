@@ -87,7 +87,8 @@ test-marga-sim *args: build-marga-sim
     set -euo pipefail
 
     cd client
-    python -m unittest test_marga_model {{args}}
+    PYTHONPATH="src:tests${PYTHONPATH:+:${PYTHONPATH}}" \
+        python -m unittest test_marga_model {{args}}
 
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
@@ -104,7 +105,8 @@ test-marcos-server *args:
     fi
 
     cd client
-    python -m unittest test_server {{args}}
+    PYTHONPATH="src:tests${PYTHONPATH:+:${PYTHONPATH}}" \
+        python -m unittest test_server {{args}}
 
 [group('Tests')]
 test *args: test-marga-sim test-marcos-server

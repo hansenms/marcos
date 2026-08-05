@@ -11,10 +11,10 @@ import warnings
 import pdb
 st = pdb.set_trace
 
-from marcos_config import GradBoard
-from server_comms import *
-import server_ops as ops
-import grad_board as gb
+from marcos_client.marcos_config import GradBoard
+from marcos_client.server_comms import *
+import marcos_client.server_ops as ops
+import marcos_client.grad_board as gb
 from test_base import TEST_CONFIG as _cfg
 
 # Bare-name aliases so the TestCase methods below can reference config fields

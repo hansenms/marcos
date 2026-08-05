@@ -3,8 +3,8 @@
 
 import numpy as np
 import warnings
-from marmachine import *
-from marcos_config import GradBoard
+from marcos_client.marmachine import *
+from marcos_client.marcos_config import GradBoard
 
 grad_data_bufs = (1, 2)
 
@@ -439,6 +439,6 @@ def cic_words(rate, set_cic_shift=False):
         return (b,), excess_factor
 
 if __name__ == "__main__":
-    from marcos_config import GradBoard
+    from marcos_client.marcos_config import GradBoard
     # Default: OCRA1 grad board. Edit if compiling for GPA-FHDO.
     csv2bin("/tmp/marga.csv", GradBoard.OCRA1)

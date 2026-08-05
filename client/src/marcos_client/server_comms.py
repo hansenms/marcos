@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from socket import socket as _Socket
 from typing import Any, NamedTuple, TypeAlias, TypedDict
 
-from marmachine import MarServerWarning
+from marcos_client.marmachine import MarServerWarning
 
 version_major = 1
 version_minor = 0

@@ -280,7 +280,7 @@ class ModelTest(unittest.TestCase):
             e_ok.run()
         # Second run: genuinely too-fast gradient updates must still raise fhdo_err.
         # Use sc.command directly to avoid compare_csv's 1-second proc.wait limit.
-        source_csv = os.path.join("csvs", "test_fhd_too_fast.csv")
+        source_csv = os.path.join(CSVS_DIR, "test_fhd_too_fast.csv")
         with self.assertWarns(mc.MarGradWarning) as cmg:
             lc = mc.csv2bin(source_csv, GradBoard.GPA_FHDO, quick_start=False,
                             initial_bufs=fhd_config['initial_bufs'],

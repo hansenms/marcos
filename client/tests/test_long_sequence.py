@@ -13,7 +13,7 @@
 
 import numpy as np
 import matplotlib.pyplot as plt
-import experiment as ex
+import marcos_client.experiment as ex
 from test_base import TEST_CONFIG
 
 import pdb

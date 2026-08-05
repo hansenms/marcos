@@ -6,7 +6,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import pdb
-import experiment as ex
+import marcos_client.experiment as ex
 from pulseq_assembler import PSAssembler
 from test_base import TEST_CONFIG
 st = pdb.set_trace

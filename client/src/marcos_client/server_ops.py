@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from socket import socket as _Socket
 from typing import Any, Literal, NamedTuple, TypedDict
 
-from server_comms import (
+from marcos_client.server_comms import (
     CommandResult,
     Reply,
     StatusDict,

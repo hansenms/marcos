@@ -5,8 +5,7 @@
 #
 
 import numpy as np
-import experiment as exp
-from test_base import TEST_CONFIG
+from marcos_client import experiment as exp
 
 class Marcostek:
     """Provides a simple API to interact with the Experiment class, with
@@ -197,6 +196,9 @@ class Marcostek:
         self._global_time += duration + rx_gate_overhead
 
 def test_marcostek():
+    # Imported here (rather than at module top) to avoid a library->tests
+    # dependency; ``test_base`` lives under the tests directory.
+    from test_base import TEST_CONFIG
     expt = exp.Experiment(config=TEST_CONFIG,
                           lo_freq=5, # MHz
                           rx_t=1.5) # us sampling rate)

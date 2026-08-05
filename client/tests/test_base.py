@@ -7,11 +7,11 @@ import sys, os, subprocess, warnings, socket, unittest, time
 import numpy as np
 import matplotlib.pyplot as plt
 
-import server_comms as sc
+import marcos_client.server_comms as sc
 
-import marcompile as mc
-import experiment as exp
-from marcos_config import MarcosConfig, GradBoard
+import marcos_client.marcompile as mc
+import marcos_client.experiment as exp
+from marcos_client.marcos_config import MarcosConfig, GradBoard
 
 import pdb
 st = pdb.set_trace
@@ -31,8 +31,14 @@ TEST_CONFIG = MarcosConfig(
 ip_address = TEST_CONFIG.ip_address
 port = TEST_CONFIG.port
 
+# Anchor path lookups (csvs, marga source tree) to this file's directory so
+# tests work regardless of CWD (e.g. ``python -m unittest`` from client/,
+# pytest from the repo root, or IDE runners).
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+CSVS_DIR = os.path.join(TESTS_DIR, "csvs")
+
 # simulation configuration
-marga_sim_path = os.path.join("..", "marga")
+marga_sim_path = os.path.normpath(os.path.join(TESTS_DIR, "..", "..", "marga"))
 marga_sim_csv = os.path.join("/tmp", "marga_sim.csv")
 
 # Set to True to debug with GTKWave -- just do one test at a time!
@@ -124,7 +130,7 @@ def compare_csv(fname, sock, proc,
                  ):
 
     board = grad_board or current_grad_board
-    source_csv = os.path.join("csvs", fname + ".csv")
+    source_csv = os.path.join(CSVS_DIR, fname + ".csv")
     lc = mc.csv2bin(source_csv, board,
                     quick_start=False, initial_bufs=initial_bufs, latencies=latencies)
     data = np.array(lc, dtype=np.uint32)
@@ -147,7 +153,7 @@ def compare_csv(fname, sock, proc,
 
         return rdata.tolist(), sdata.tolist()
     else:
-        ref_csv = os.path.join("csvs", "ref_" + fname + ".csv")
+        ref_csv = os.path.join(CSVS_DIR, "ref_" + fname + ".csv")
         with open(ref_csv, "r") as ref:
             refl = ref.read().splitlines()
         with open(marga_sim_csv, "r") as sim:
@@ -173,14 +179,14 @@ def compare_dict(source_dict, ref_fname, sock, proc,
     sock.close()
     proc.wait(1) # wait a short time for simulator to close
 
-    ref_csv = os.path.join("csvs", ref_fname + ".csv")
+    ref_csv = os.path.join(CSVS_DIR, ref_fname + ".csv")
     with open(ref_csv, "r") as ref:
         refl = ref.read().splitlines()
     with open(marga_sim_csv, "r") as sim:
         siml = sim.read().splitlines()
     # return refl, siml
 
-    ref_csv = os.path.join("csvs", ref_fname + ".csv")
+    ref_csv = os.path.join(CSVS_DIR, ref_fname + ".csv")
     if ignore_start_delay:
         rdata = np.loadtxt(ref_csv, skiprows=1, delimiter=',', comments='#').astype(np.uint32)
         sdata = np.loadtxt(marga_sim_csv, skiprows=1, delimiter=',', comments='#').astype(np.uint32)
@@ -230,14 +236,14 @@ def compare_expt_dict(source_dict, ref_fname, sock, proc,
     sock.close()
     proc.wait(1) # wait a short time for simulator to close
 
-    ref_csv = os.path.join("csvs", ref_fname + ".csv")
+    ref_csv = os.path.join(CSVS_DIR, ref_fname + ".csv")
     with open(ref_csv, "r") as ref:
         refl = ref.read().splitlines()
     with open(marga_sim_csv, "r") as sim:
         siml = sim.read().splitlines()
     # return refl, siml
 
-    ref_csv = os.path.join("csvs", ref_fname + ".csv")
+    ref_csv = os.path.join(CSVS_DIR, ref_fname + ".csv")
     if ignore_start_delay:
         rdata = np.loadtxt(ref_csv, skiprows=1, delimiter=',', comments='#').astype(np.uint32)
         sdata = np.loadtxt(marga_sim_csv, skiprows=1, delimiter=',', comments='#').astype(np.uint32)

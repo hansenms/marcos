@@ -2,8 +2,8 @@
 
 import numpy as np
 import matplotlib.pyplot as plt
-import experiment as ex
-from marcos_config import MarcosConfig, GradBoard
+import marcos_client.experiment as ex
+from marcos_client.marcos_config import MarcosConfig, GradBoard
 
 import pdb
 st = pdb.set_trace
