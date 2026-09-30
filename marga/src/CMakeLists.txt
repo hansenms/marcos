@@ -38,6 +38,24 @@ set(SERVER_SRC	${SERVER_PATH}/hardware.cpp
 		${SERVER_PATH}/iface.cpp
 		${SERVER_PATH}/mpack/mpack.c)
 
+# Generate version.hpp from the server's template so marga_sim (and the
+# shared server sources it compiles) can #include "version.hpp".
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${SERVER_PATH}/../VERSION" _raw_version)
+string(STRIP "${_raw_version}" _raw_version)
+# Parse major.minor.patch into the same variables the server CMakeLists uses.
+string(REPLACE "." ";" _ver_parts "${_raw_version}")
+list(GET _ver_parts 0 PROJECT_VERSION_MAJOR)
+list(GET _ver_parts 1 PROJECT_VERSION_MINOR)
+list(GET _ver_parts 2 PROJECT_VERSION_PATCH)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/${SERVER_PATH}/version.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/version.hpp"
+)
+
+# Re-run CMake configure when server/VERSION changes so version.hpp stays in sync.
+set_property(DIRECTORY APPEND PROPERTY
+    CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${SERVER_PATH}/../VERSION")
+
 # Force single-threaded Verilator to avoid a runtime abort when the
 # Verilator model's build-time thread count doesn't match the
 # VerilatedContext runtime default (which varies between Verilator
@@ -48,7 +66,7 @@ set(VERILATOR_THREADS "1" CACHE STRING "Number of Verilator simulation threads")
 add_compile_definitions(VERILATOR_BUILD)
 
 add_executable(marga_sim marga_sim_main.cpp marga_model.cpp ${SERVER_SRC})
-target_include_directories(marga_sim PRIVATE ${SERVER_PATH} "./")
+target_include_directories(marga_sim PRIVATE ${SERVER_PATH} "./" "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Enforce -Werror only on marga's own source files. Verilator itself
 # adds a handful of its runtime .cpp files (verilated.cpp,

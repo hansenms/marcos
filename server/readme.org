@@ -6,9 +6,67 @@ This handles communication between the [[https://github.com/vnegnev/marcos_clien
 
 Utilises the [[https://github.com/ludocode/mpack][MPack]] C library for server-client communications via the msgpack protocol.
 
+* Distribution model
+
+=marcos_server= is a C++ binary that runs *on the Red Pitaya*. It is never imported by Python — a consumer copies the binary onto the board and runs it. The default consumer reference is therefore a **pinned, prebuilt binary artifact** rather than a from-source compile:
+
+1. Whenever =server/VERSION= changes on =main=, this repo's CI cross-compiles =marcos_server= for the Red Pitaya target (=arm-linux-musleabihf=, =armv7l=) on an ordinary hosted x86_64 runner (no board in the loop), then creates the corresponding tag and GitHub Release. See [[file:../.github/workflows/release-marcos-server.yml][=.github/workflows/release-marcos-server.yml=]].
+2. CI publishes the binary as a GitHub Release asset named =marcos_server-<version>-armv7l-musl= alongside a =SHA256SUMS= manifest.
+3. CI publishes the matching FPGA bitstream (=marcos_fpga_rp-122.bit=) and device-tree overlay (=marcos_fpga_rp-122.dtbo=) from =extras/= in the same release, so the server binary and the gateware it talks to are versioned together — they are as tightly coupled as the client and server.
+4. Consumers pin a version: instead of building the binary themselves, they download =marcos_server-<version>-armv7l-musl=, verify the checksum, and deploy it to the board.
+
+Building from source stays available for development (see below); the point is only that the default consumer reference is a pinned, prebuilt artifact.
+
 * Setup
 
-** Compilation
+** Consuming a released binary
+
+Recommended for anyone who just wants to run =marcos_server= on a Red Pitaya:
+
+#+BEGIN_SRC sh
+  # Pick a released tag from the GitHub Releases page.
+  VERSION=v1.0.7
+
+  # Download the server binary + FPGA gateware + checksum manifest.
+  curl -LO "https://github.com/marcos-mri/marcos/releases/download/${VERSION}/marcos_server-${VERSION}-armv7l-musl"
+  curl -LO "https://github.com/marcos-mri/marcos/releases/download/${VERSION}/marcos_fpga_rp-122-${VERSION}.bit"
+  curl -LO "https://github.com/marcos-mri/marcos/releases/download/${VERSION}/marcos_fpga_rp-122-${VERSION}.bit.bin"
+  curl -LO "https://github.com/marcos-mri/marcos/releases/download/${VERSION}/marcos_fpga_rp-122-${VERSION}.dtbo"
+  curl -LO "https://github.com/marcos-mri/marcos/releases/download/${VERSION}/SHA256SUMS"
+
+  # Verify.
+  sha256sum -c SHA256SUMS
+  chmod +x "marcos_server-${VERSION}-armv7l-musl"
+
+  # Copy to the board (see marcos_extras for the FPGA loading step).
+  scp "marcos_server-${VERSION}-armv7l-musl" \
+      "marcos_fpga_rp-122-${VERSION}.bit" \
+      "marcos_fpga_rp-122-${VERSION}.bit.bin" \
+      "marcos_fpga_rp-122-${VERSION}.dtbo" \
+      root@<red-pitaya>:/root/
+#+END_SRC
+
+** Cross-compiling from source (dev host)
+
+Uses [[https://ziglang.org/][Zig]] as a hermetic C/C++ compiler driver (=zig cc= bundles clang + the target's headers and libc). A single =zig= install cross-compiles for the Red Pitaya's =armv7l=/=musl= target from an ordinary x86_64 host — no separate cross-toolchain or sysroot to assemble. All of =zig=, =cmake= and =ninja= are pinned in [[file:../pixi.toml][=pixi.toml=]]; the release CI uses the exact same versions.
+
+#+BEGIN_SRC sh
+  # From the repo root, with the pixi env active:
+  just build-marcos-server-executable
+
+  # Produces server/src/build/marcos_server, a statically linked
+  # armv7l/musl ELF that runs directly on the Red Pitaya.
+
+  # To also stage a versioned binary + the matching FPGA .bit/.dtbo and
+  # a SHA256SUMS manifest under server/dist/ (what the release CI ships):
+  just package-marcos-server
+#+END_SRC
+
+The recipe invokes =cmake= with =CC="zig cc -target arm-linux-musleabihf"= (and the C++ equivalent) plus =-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l=. There is no separate toolchain file — [[file:src/CMakeLists.txt][=server/src/CMakeLists.txt=]] already handles the cross-compile branch when =CMAKE_SYSTEM_PROCESSOR= is =armv7l=.
+
+** Native compilation on the Red Pitaya
+
+Still supported for on-device dev work and quick local builds. Not the source of release artifacts.
 
 On the SDRLab, inside the repo after cloning and choosing the right branch:
 

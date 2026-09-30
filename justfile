@@ -2,7 +2,22 @@ set shell := ['bash', '-ceuo', 'pipefail']
 
 marga_build_dir := "marga/build"
 
+# Cross-compiled marcos_server build tree. Sits directly under
+# `server/src/` (next to CMakeLists.txt)
+marcos_server_build_dir := "server/src/build"
+
+# Where release-style staged artifacts land: the renamed marcos_server
+# binary, the FPGA .bit/.dtbo copied from extras/, and a SHA256SUMS
+# manifest. CI uploads the contents of this directory as GitHub Release
+# assets; locally it's useful for inspecting what a release would ship.
+marcos_release_dir := "server/dist"
+
 rp_hostname := env_var_or_default('MARCOS_RP_HOST', '')
+
+# Version string embedded in release artifact filenames.
+# On CI this is derived from server/VERSION (e.g. v1.0.7); locally it defaults
+# to `dev-<short-sha>` so the same recipe works without a tag.
+marcos_server_version := env_var_or_default('MARCOS_SERVER_VERSION', '')
 
 # Shell snippet shared by the marga_sim configure/build recipes below.
 # Sets zig as a hermetic C/C++ toolchain (see the recipe headers for
@@ -26,8 +41,7 @@ marga_build_env := '''
 
 # Configure the marga Verilator simulator build directory.
 #
-# Mirrors monarch's `configure-marga-sim` recipe: generates Ninja, builds
-# in Release, uses zig as a hermetic C/C++ toolchain, and pins
+# generates Ninja, builds in Release, uses zig as a hermetic C/C++ toolchain, and pins
 # VERILATOR_THREADS=1 because single-threaded Verilator is much faster
 # for the tests here (synchronization overhead dominates for a model
 # this small, and a mismatch between build-time thread count and the
@@ -37,8 +51,7 @@ marga_build_env := '''
 # its FST tracer, which we satisfy from the pixi env's $CONDA_PREFIX.
 # zig's hermetic sysroot means the linker never mixes conda's ld with
 # system glibc (which produces `_dl_sym@GLIBC_PRIVATE` unresolved
-# references when the two disagree). It also matches how monarch drives
-# the same build via `just build-marga-sim`.
+# references when the two disagree).
 [group('Marga Sim')]
 configure-marga-sim:
     #! /usr/bin/env bash
@@ -110,3 +123,118 @@ test-marcos-server *args:
 
 [group('Tests')]
 test *args: test-marga-sim test-marcos-server
+
+
+########################################
+# marcos_server cross-compile / release section
+########################################
+
+# Configure the marcos_server cross-compile build for the Red Pitaya
+# (armv7l, musl libc).
+#
+# uses zig as a hermetic C/C++ toolchain, with `-target arm-linux-musleabihf` baked
+# into CC/CXX so CMake preserves the target on every compiler invocation
+# (this survives server/src/CMakeLists.txt overwriting CMAKE_*_FLAGS,
+# because CC's fixed args become part of CMAKE_C_COMPILER, not
+# CMAKE_C_FLAGS). `-DCMAKE_SYSTEM_NAME=Linux` /
+# `-DCMAKE_SYSTEM_PROCESSOR=armv7l` selects the cross-compile branch of
+# server/src/CMakeLists.txt. No separate toolchain file is required.
+#
+# The board can still build the server natively with its own cmake/make
+# — see server/readme.org — but that path is for on-device dev work.
+# Release artifacts come from this cross-compile so they're reproducible
+# on an ordinary hosted CI runner without a Red Pitaya in the loop
+[group('marcos_server')]
+configure-marcos-server-executable:
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    mkdir -p {{marcos_server_build_dir}}
+    cd {{marcos_server_build_dir}}
+
+    export CC="zig cc -target arm-linux-musleabihf"
+    export CXX="zig c++ -target arm-linux-musleabihf"
+    cmake \
+        -G Ninja \
+        -DCMAKE_SYSTEM_NAME=Linux \
+        -DCMAKE_SYSTEM_PROCESSOR=armv7l \
+        -DCMAKE_BUILD_TYPE=Release \
+        ..
+
+[group('marcos_server')]
+@clean-marcos-server:
+    rm -rf {{marcos_server_build_dir}}
+
+[group('marcos_server')]
+build-marcos-server-executable:
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    if [ ! -f "{{marcos_server_build_dir}}/build.ninja" ]; then
+        just configure-marcos-server-executable
+    fi
+
+    cmake --build {{marcos_server_build_dir}}
+
+# Stage release artifacts under {{marcos_release_dir}}: the versioned
+# marcos_server binary, the matching FPGA bitstream / device-tree overlay
+# from extras/, and a SHA256SUMS manifest covering all four. The server
+# binary and gateware are as tightly coupled as the client and server, so
+# they ship in the same release and hash together.
+[group('marcos_server')]
+package-marcos-server: build-marcos-server-executable
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    version="{{marcos_server_version}}"
+    if [ -z "$version" ]; then
+        # Local dev default: never collides with a real tag.
+        version="dev-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    fi
+
+    dist="{{marcos_release_dir}}"
+    rm -rf "$dist"
+    mkdir -p "$dist"
+
+    server_asset="marcos_server-${version}-armv7l-musl"
+    cp "{{marcos_server_build_dir}}/marcos_server" "$dist/$server_asset"
+    chmod +x "$dist/$server_asset"
+
+    # FPGA gateware is versioned with the server binary it talks to.
+    cp extras/marcos_fpga_rp-122.bit      "$dist/marcos_fpga_rp-122-${version}.bit"
+    cp extras/marcos_fpga_rp-122.bit.bin  "$dist/marcos_fpga_rp-122-${version}.bit.bin"
+    cp extras/marcos_fpga_rp-122.dtbo     "$dist/marcos_fpga_rp-122-${version}.dtbo"
+
+    # One combined checksum manifest so consumers can verify the whole
+    # release set with a single `sha256sum -c SHA256SUMS`.
+    (
+        cd "$dist"
+        sha256sum \
+            "$server_asset" \
+            "marcos_fpga_rp-122-${version}.bit" \
+            "marcos_fpga_rp-122-${version}.bit.bin" \
+            "marcos_fpga_rp-122-${version}.dtbo" \
+            > SHA256SUMS
+    )
+
+    echo "Staged release artifacts in $dist:"
+    ls -1 "$dist"
+
+# Build a local preview/test version of marcos_server for manual
+# testing before merging to main.  Produces the same artifacts as
+# `package-marcos-server` but forces a
+# `v<server-version>-preview.<short-sha>` version string and prints
+# verification info.
+[group('marcos_server')]
+preview-marcos-server:
+    #! /usr/bin/env bash
+    set -euo pipefail
+    server_version="$(tr -d '[:space:]' < server/VERSION)"
+    export MARCOS_SERVER_VERSION="v${server_version}-preview.$(git rev-parse --short=12 HEAD)"
+    just package-marcos-server
+    echo ""
+    echo "Preview build ready — artifacts in {{marcos_release_dir}}/"
+    echo "Version: $MARCOS_SERVER_VERSION"
+    if command -v file >/dev/null 2>&1; then
+        file "{{marcos_release_dir}}/marcos_server-${MARCOS_SERVER_VERSION}-armv7l-musl"
+    fi

@@ -1,0 +1,57 @@
+name: Test marga model
+description: Build marga_sim and run the client unit tests against it
+
+runs:
+  using: composite
+  steps:
+    - name: Install system dependencies
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential psmisc util-linux
+
+    - name: Set up Pixi environment
+      uses: prefix-dev/setup-pixi@v0.8.14
+      with:
+        pixi-version: v0.74.0
+        cache: true
+        activate-environment: true
+
+    - name: Report tool versions
+      shell: bash
+      run: |
+        just --version
+        verilator --version
+        cmake --version
+        ninja --version
+        python --version
+
+    - name: Build marga_sim
+      shell: bash
+      run: just build-marga-sim
+
+    - name: Run client unit tests against marga_sim
+      shell: bash
+      env:
+        MPLBACKEND: Agg
+      run: just test-marga-sim -v -f
+
+    - name: Print tail of failing test's marga_sim CSV
+      if: failure()
+      shell: bash
+      run: |
+        if [ -f /tmp/marga_sim.csv ]; then
+          echo "----- /tmp/marga_sim.csv (tail) -----"
+          tail -n 200 /tmp/marga_sim.csv || true
+        fi
+
+    - name: Upload failing test's marga_sim CSV
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: marga_sim-failure-csv
+        path: /tmp/marga_sim.csv
+        if-no-files-found: ignore
