@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.25,<1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "marcos-client"
+version = "1.1.0"
+description = "Python client for the MaRCoS MRI control system (server communication, sequence compiler and Experiment API)."
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.12,<3.15"
+license = { file = "LICENSE" }
+authors = [{ name = "Vlad Negnevitsky" }]
+keywords = ["MRI", "MaRCoS", "NMR", "hardware", "Red Pitaya", "FPGA"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=2.3.3,<3",
+    "scipy>=1.15.0,<2",
+    "matplotlib>=3.10.8,<4",
+    "msgpack>=1.1.2,<2",
+    "beartype>=0.22.5,<0.23",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9.0.1,<10"]
+
+[project.urls]
+Homepage = "https://github.com/marcos-mri/marcos"
+Repository = "https://github.com/marcos-mri/marcos"
+Issues = "https://github.com/marcos-mri/marcos/issues"
+Wiki = "https://github.com/vnegnev/marcos_extras/wiki"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/marcos_client"]
+
+[tool.hatch.build.targets.sdist]
+# Ship the package source, licence, readme and tests + fixtures.
+# Simulator CSVs / .seq / ref_loopback.npz are included so downstream
+# users can run the test suite from an sdist.
+include = ["/src", "/tests", "/examples", "/README.md", "/LICENSE"]
+
+[tool.pytest.ini_options]
+# Tests import their shared configuration as a top-level module.
+testpaths = ["tests"]
+pythonpath = ["tests"]

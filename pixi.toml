@@ -15,6 +15,10 @@ ruff = ">=0.14.9,<0.15"
 ty = ">=0.0.3,<0.0.4"
 pytest = ">=9.0.1,<10"
 pre-commit = ">=4.0.0,<5"
+hatchling = ">=1.25,<1.27"
+python-build = ">=1.2.2,<2"
+twine = ">=6.0.0,<7"
+pip = ">=25,<27"
 just = ">=1.43.0,<2"
 cmake = ">=4.1.2,<5"
 ninja = ">=1.13.2,<2"
@@ -34,3 +38,10 @@ verilator = ">=5.44,<6"
 # they're plumbed into the marga_sim build.
 lz4-c = ">=1.10,<2"
 zlib = ">=1.3,<2"
+
+# Install the marcos-client Python package (client/pyproject.toml) into the
+# pixi env in editable mode. This makes ``import marcos_client`` work
+# everywhere without ``PYTHONPATH`` hacks, and picks up any local edits
+# without reinstalling.
+[pypi-dependencies]
+marcos-client = { path = "./client", editable = true }

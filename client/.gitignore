@@ -3,3 +3,7 @@
 *.log
 *.vscode
 # ocra_lib/
+# Packaging / build artefacts
+/build/
+/dist/
+*.egg-info/

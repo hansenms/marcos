@@ -99,9 +99,8 @@ test-marga-sim *args: build-marga-sim
     #! /usr/bin/env bash
     set -euo pipefail
 
-    cd client
-    PYTHONPATH="src:tests${PYTHONPATH:+:${PYTHONPATH}}" \
-        python -m unittest test_marga_model {{args}}
+    cd client/tests
+    python -m unittest test_marga_model {{args}}
 
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
@@ -117,12 +116,60 @@ test-marcos-server *args:
         exit
     fi
 
-    cd client
-    PYTHONPATH="src:tests${PYTHONPATH:+:${PYTHONPATH}}" \
-        python -m unittest test_server {{args}}
+    cd client/tests
+    python -m unittest test_server {{args}}
 
 [group('Tests')]
 test *args: test-marga-sim test-marcos-server
+
+
+########################################
+# Client PyPI packaging
+########################################
+
+# Build sdist and wheel for the marcos-client Python package.
+# Artefacts land in client/dist/.
+[group('Package')]
+build-client:
+    #! /usr/bin/env bash
+    set -euo pipefail
+    rm -rf client/dist
+    cd client && python -m build
+
+# Run twine's PyPI-compatibility checks against everything in client/dist.
+[group('Package')]
+check-client: build-client
+    #! /usr/bin/env bash
+    set -euo pipefail
+    python -m twine check client/dist/*
+
+# Upload client/dist/* to TestPyPI. Requires TWINE_USERNAME=__token__ and
+# TWINE_PASSWORD set to a TestPyPI API token in the environment.
+[group('Package')]
+publish-client-test: check-client
+    #! /usr/bin/env bash
+    set -euo pipefail
+    python -m twine upload --repository testpypi client/dist/*
+
+# Upload client/dist/* to real PyPI. Requires TWINE_USERNAME=__token__ and
+# TWINE_PASSWORD set to a PyPI API token in the environment.
+[group('Package')]
+publish-client: check-client
+    #! /usr/bin/env bash
+    set -euo pipefail
+    python -m twine upload client/dist/*
+
+# Build the client wheel, run twine checks, and install it locally into
+# the current pixi environment for manual testing before merging.
+[group('Package')]
+preview-client: check-client
+    #! /usr/bin/env bash
+    set -euo pipefail
+    pip install --force-reinstall --no-deps client/dist/*.whl
+    version=$(python -c "from marcos_client import __version__; print(__version__)")
+    echo ""
+    echo "Preview installed: marcos-client ${version}"
+    echo "Wheel: $(ls client/dist/*.whl)"
 
 
 ########################################
