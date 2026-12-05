@@ -138,6 +138,16 @@ def csv2bin(path, grad_board, quick_start=False, initial_bufs=np.zeros(MARGA_BUF
 
     return cl2bin(changelist, changelist_grad, grad_board, initial_bufs)
 
+
+_DICT_COLUMNS = (
+    'clock cycles', 'tx0_i', 'tx0_q', 'tx1_i', 'tx1_q', 'fhdo_vx', 'fhdo_vy', 'fhdo_vz', 'fhdo_vz2',
+    'ocra1_vx', 'ocra1_vy', 'ocra1_vz', 'ocra1_vz2', 'rx0_rate', 'rx1_rate',
+    'rx0_rate_valid', 'rx1_rate_valid', 'rx0_rst_n', 'rx1_rst_n', 'rx0_en', 'rx1_en',
+    'tx_gate', 'rx_gate', 'trig_out', 'leds',
+    'lo0_freq', 'lo1_freq', 'lo2_freq', 'lo0_rst', 'lo1_rst', 'lo2_rst', 'rx0_lo', 'rx1_lo',
+)
+
+
 def dict2bin(sd, grad_board, initial_bufs=np.zeros(MARGA_BUFS, dtype=np.uint16), latencies = np.zeros(MARGA_BUFS, dtype=np.int32)):
     """sd: sequence dictionary, consisting of something in the form of:
 
@@ -157,18 +167,15 @@ def dict2bin(sd, grad_board, initial_bufs=np.zeros(MARGA_BUFS, dtype=np.uint16),
     like slow RF amps, very long cables etc
     """
 
-    col_arr = ['clock cycles', 'tx0_i', 'tx0_q', 'tx1_i', 'tx1_q', 'fhdo_vx', 'fhdo_vy', 'fhdo_vz', 'fhdo_vz2',
-               'ocra1_vx', 'ocra1_vy', 'ocra1_vz', 'ocra1_vz2', 'rx0_rate', 'rx1_rate',
-               'rx0_rate_valid', 'rx1_rate_valid', 'rx0_rst_n', 'rx1_rst_n', 'rx0_en', 'rx1_en',
-               'tx_gate', 'rx_gate', 'trig_out', 'leds',
-               'lo0_freq', 'lo1_freq', 'lo2_freq', 'lo0_rst', 'lo1_rst', 'lo2_rst',
-               'rx0_lo', 'rx1_lo', ] # TODO: these two rows aren't yet in the CSV and thus aren't tested by test_marga_model.py
+    return _dict2bin(sd, grad_board, initial_bufs, latencies)
 
+
+def _dict2bin(sd, grad_board, initial_bufs, latencies, *, state=None, final=True):
     changelist = []
     changelist_grad = []
 
     for k, vals in sd.items(): # iterate over dictionary keys
-        col_idx = col_arr.index(k)
+        col_idx = _DICT_COLUMNS.index(k)
         changelist_grad_local = []
         buf_idces, values, masks = col2buf(col_idx, vals[1], grad_board) # single element or array of values
         t_corr = vals[0] - latencies[buf_idces[0]]
@@ -186,7 +193,10 @@ def dict2bin(sd, grad_board, initial_bufs=np.zeros(MARGA_BUFS, dtype=np.uint16),
             changelist_grad_local.sort(key=lambda change: change[0])
             changelist_grad += changelist_grad_local
 
-    return cl2bin(changelist, changelist_grad, grad_board, initial_bufs)
+    if state is None:
+        return cl2bin(changelist, changelist_grad, grad_board, initial_bufs)
+    return _cl2bin(changelist, changelist_grad, grad_board, initial_bufs, state=state, final=final)
+
 
 def cl2bin(changelist, changelist_grad, grad_board,
            initial_bufs=np.zeros(MARGA_BUFS, dtype=np.uint16)):
@@ -202,6 +212,25 @@ def cl2bin(changelist, changelist_grad, grad_board,
     per-board timing / broadcast logic below.
 
     Also accepts non-default initial values to program the buffers to."""
+    return _cl2bin(changelist, changelist_grad, grad_board, initial_bufs)
+
+
+class _CompilerState:
+    """Encoder state carried across independent chunks of the same acquisition."""
+
+    def __init__(self, initial_bufs):
+        self.gradient_ticks = [0, 0]
+        self.values = initial_bufs.copy()
+        self.last_tick = 0
+        self.waits = np.zeros(MARGA_BUFS, dtype=np.int32)
+        self.first = True
+        self.removed = 0
+
+
+def _cl2bin(changelist, changelist_grad, grad_board, initial_bufs, *, state=None, final=True):
+    incremental = state is not None
+    if not incremental:
+        state = _CompilerState(initial_bufs)
 
     # Process the grad changelist, depending on what GPA is being used etc
     # Sort in pairs of changes, because otherwise channels can get mixed up
@@ -212,7 +241,7 @@ def cl2bin(changelist, changelist_grad, grad_board,
     changelist_grad_paired.sort(key=sortfn_paired) # sort by time
     changelist_grad = [k for sl in changelist_grad_paired for k in sl] # https://stackabuse.com/python-how-to-flatten-list-of-lists/
 
-    t_last = [0, 0] # no updates have previously happened; [LSB, MSB]
+    t_last = state.gradient_ticks  # Last [LSB, MSB] gradient updates.
     spi_div = (initial_bufs[0] & 0xfc) >> 2
     changelist_grad_shifted = []
     num_chgs = [0, 0] # [LSB, MSB]
@@ -256,7 +285,10 @@ def cl2bin(changelist, changelist_grad, grad_board,
                 changelist_grad_shifted.append(c)
         else:
             if t - t_last[idx] < 24 * (1 + spi_div) + 2: #
-                warnings.warn("Gradient updates are too frequent for selected SPI divider. Missed samples are likely!", MarGradWarning)
+                message = "Gradient updates are too frequent for selected SPI divider. Missed samples are likely!"
+                if incremental:
+                    raise MarGradWarning(message)
+                warnings.warn(message, MarGradWarning)
 
             # if data == grad_vals[idx]: # no actual change to buffer output
             #     continue # skip this change
@@ -274,7 +306,7 @@ def cl2bin(changelist, changelist_grad, grad_board,
 
     # Process and combine the change list into discrete sets of operations at each time, i.e. an output list
     def cl2ol(changelist):
-        current_bufs = initial_bufs.copy()
+        current_bufs = state.values
         current_time = changelist[0][0]
         unique_times = []
         unique_changes = []
@@ -316,7 +348,11 @@ def cl2bin(changelist, changelist_grad, grad_board,
     changes = cl2ol(changelist)
 
     # warn about all the removed instructions if there are more than a maximum number
-    if len(removed_instruction_warnings) > max_removed_instructions:
+    if incremental:
+        state.removed += len(removed_instruction_warnings)
+        if state.removed > max_removed_instructions:
+            raise MarRemovedInstructionWarning("Too many waveform updates had no effect.")
+    elif len(removed_instruction_warnings) > max_removed_instructions:
         for riw in removed_instruction_warnings:
             warnings.warn(riw, MarRemovedInstructionWarning)
         warnings.warn("NOTE: Fewer than {:d} removed-instruction warnings will not be printed -- keep this in mind when searching for the root cause.".format(max_removed_instructions))
@@ -334,11 +370,12 @@ def cl2bin(changelist, changelist_grad, grad_board,
             ch_prev[3] = timediff # make prev. event's buffers output in its future
 
     # convert to differential timesteps
-    last_time = 0
+    last_time = state.last_tick
     for ch in changes:
         ch0 = ch[0]
         ch[0] = ch0 - last_time
         last_time = ch0
+    state.last_tick = last_time
 
     # Interpretation of each element of changes list:
     # [time when all instructions for this change will have completed,
@@ -350,19 +387,19 @@ def cl2bin(changelist, changelist_grad, grad_board,
 
     # Write out initial buffer values
     bdata = []
-    addr = 0
-    states = initial_bufs
-    # Clear GRAD_CTRL (buf 0) first to ensure fhdo_en=0 and ocra1_en=0 while
-    # GRAD_MSB/GRAD_LSB are being written. A previous sequence run may have left
-    # these bits set, which would trigger a spurious SPI transfer when the MSB
-    # buffer is strobed during the reversed initial_bufs sequence below.
-    bdata.append(instb(GRAD_CTRL, 0, 0))
-    # reversed order, so that grad board is enabled last of all (to avoid spurious initial transfer)
-    for k, ib in enumerate(reversed(initial_bufs)):
-        bdata.append(instb(MARGA_BUFS-1-k, k, ib))
+    if state.first:
+        # Clear GRAD_CTRL (buf 0) first to ensure fhdo_en=0 and ocra1_en=0 while
+        # GRAD_MSB/GRAD_LSB are being written. A previous sequence run may have left
+        # these bits set, which would trigger a spurious SPI transfer when the MSB
+        # buffer is strobed during the reversed initial_bufs sequence below.
+        bdata.append(instb(GRAD_CTRL, 0, 0))
+        # reversed order, so that grad board is enabled last of all (to avoid spurious initial transfer)
+        for k, ib in enumerate(reversed(initial_bufs)):
+            bdata.append(instb(MARGA_BUFS-1-k, k, ib))
+        state.first = False
 
     last_buf_time_left = np.zeros(MARGA_BUFS, dtype=np.int32)
-    buf_time_left = np.zeros(MARGA_BUFS, dtype=np.int32)
+    buf_time_left = state.waits
     # buf_empty_time = np.zeros(MARGA_BUFS, dtype=np.int32)
     debug_print("changes:")
     for k in changes:
@@ -415,8 +452,8 @@ def cl2bin(changelist, changelist_grad, grad_board,
 
         buf_time_left -= b_instrs # take into account execution time of this timestep
 
-    # Finish sequence
-    bdata.append(insta(IFINISH, 0))
+    if final:
+        bdata.append(insta(IFINISH, 0))
     return bdata
 
 CIC_SLOWEST_RATE_NEAREST_POW2 = 1 << np.ceil(np.log2(CIC_SLOWEST_RATE)).astype(int)

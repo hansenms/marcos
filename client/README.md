@@ -43,3 +43,8 @@ variables, or another configuration source.
 Creating an `Experiment` opens a connection to the configured MaRCoS server.
 See the [examples](https://github.com/marcos-mri/marcos/tree/main/client/examples)
 and the MaRCoS wiki for sequence construction and execution examples.
+
+## Experimental instruction streaming
+
+The [TXG1 guide](../docs/txg1.md) documents the compatible server, the
+standalone Python transport, and the incremental compiler.

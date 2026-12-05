@@ -5,6 +5,9 @@
 #include <sstream>
 #include <iostream>
 #include <cassert>
+#include <poll.h>
+#include <sys/time.h>
+#include "txg1_ingress.hpp"
 
 extern hardware *hw;
 
@@ -122,7 +125,7 @@ mpack_node_t server_action::get_command_and_start_reply(const char *cstr, int &s
 	return node;
 }
 
-int server_action::process_request() {
+int server_action::process_request(txg1_ingress *txg1) {
 	if (_request_type != marcos_request) {
 		mpack_start_map(_wr, 0); // dummy map, has no content since no results will be returned
 		mpack_finish_map(_wr);
@@ -141,7 +144,7 @@ int server_action::process_request() {
 	// default: run the request on the hardware, feeding in this server_action object
 	try {
 		// int problems = hw->run_request(*this);
-		hw->run_request(*this);
+		hw->run_request(*this, txg1);
 	} catch (std::runtime_error &e) {
 		add_error(e.what());
 	}
@@ -233,7 +236,8 @@ void server_action::emergency_stop() {
 	// exit(EXIT_FAILURE);
 }
 
-iface::iface(unsigned port) {
+iface::iface(unsigned port, unsigned max_request_mib) :
+	_request_limit(std::size_t(max_request_mib) * 1024 * 1024) {
 	init(port);
 }
 
@@ -268,6 +272,71 @@ void iface::init(unsigned port) {
 	fprintf(stderr, "Listening on %s:%u\n", inet_ntoa(_address.sin_addr), port);
 }
 
+// Preserve the established MaRCoS Rx and terminal reply formats for TXG1.
+static void serve_txg1(int fd) {
+	txg1_ingress input(fd);
+	try {
+		const timeval limit{5, 0};
+		if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0)
+			throw std::runtime_error("Cannot bound the TXG1 reply timeout");
+		input.admit();
+		if (!hw->fpga_idle()) throw std::runtime_error("TXG1 requires an idle FPGA before Ready");
+		input.ready();
+	} catch (const std::exception &error) {
+		txg1_ingress::send_error(fd, error.what());
+		return;
+	}
+
+	std::array<char, 128> request{};
+	mpack_writer_t request_writer;
+	mpack_writer_init(&request_writer, request.data(), request.size());
+	mpack_start_array(&request_writer, 5);
+	mpack_write_u32(&request_writer, marcos_request);
+	mpack_write_u32(&request_writer, 0);
+	mpack_start_map(&request_writer, 1);
+	mpack_write_kv(&request_writer, "stream_response", true);
+	mpack_finish_map(&request_writer);
+	mpack_write_u32(&request_writer, SERVER_VERSION_UINT);
+	mpack_start_map(&request_writer, 2);
+	mpack_write_cstr(&request_writer, "set_gpa_zero_words");
+	mpack_start_array(&request_writer, txg1_ingress::park_words.size());
+	for (const auto word : txg1_ingress::park_words) mpack_write_u32(&request_writer, word);
+	mpack_finish_array(&request_writer);
+	mpack_write_cstr(&request_writer, "run_seq");
+	mpack_write_bin(&request_writer, "", 0);
+	mpack_finish_map(&request_writer);
+	mpack_finish_array(&request_writer);
+	const auto size = mpack_writer_buffer_used(&request_writer);
+	if (mpack_writer_destroy(&request_writer) != mpack_ok)
+		throw std::runtime_error("Cannot encode TXG1 run action");
+
+	mpack_tree_t tree;
+	mpack_tree_init_data(&tree, request.data(), size);
+	struct release_tree {
+		mpack_tree_t *tree;
+		~release_tree() { mpack_tree_destroy(tree); }
+	} close_tree{&tree};
+	mpack_tree_parse(&tree);
+
+	stream_t stream{fd};
+	std::array<char, 8192> response{};
+	mpack_writer_t writer;
+	mpack_writer_init(&writer, response.data(), response.size());
+	struct release_writer {
+		mpack_writer_t *writer;
+		~release_writer() { if (writer) mpack_writer_destroy(writer); }
+	} close_writer{&writer};
+	mpack_writer_set_context(&writer, &stream);
+	mpack_writer_set_flush(&writer, &write_stream);
+	server_action action(mpack_tree_root(&tree), &writer, &stream);
+	action.process_request(&input);
+	action.finish_reply();
+	action.send_reply();
+	close_writer.writer = nullptr;
+	if (mpack_writer_destroy(&writer) != mpack_ok)
+		throw std::runtime_error("TXG1 terminal reply failed");
+}
+
 void iface::run_stream() {
 	const unsigned max_size = 1024 * 1024 * 32;
 	const unsigned max_nodes = 8192;
@@ -282,9 +351,30 @@ void iface::run_stream() {
 			exit(EXIT_FAILURE);
 		}
 
+		if (hw->txg1_enabled()) {
+			// MessagePack requests start with an array, never the TXG1 discriminator.
+			const int fd = _stream_fd.fd;
+			pollfd input{fd, POLLIN, 0};
+			char first = 0;
+			if (poll(&input, 1, 10000) <= 0 || recv(fd, &first, 1, MSG_PEEK) != 1) {
+				close(fd);
+				continue;
+			}
+			if (first == 'T') {
+				try {
+					serve_txg1(fd);
+				} catch (const std::exception &error) {
+					fprintf(stderr, "TXG1 connection closed: %s\n", error.what());
+				}
+				txg1_ingress::finish_exchange(fd);
+				close(fd);
+				continue;
+			}
+		}
+
 		// mpack reader mechanism
 		mpack_tree_t tree;
-		mpack_tree_init_stream(&tree, &read_stream, &_stream_fd, max_size, max_nodes);
+		mpack_tree_init_stream(&tree, &read_stream, &_stream_fd, _request_limit, max_nodes);
 
 		// mpack writer mechanism
 		// CONTINUE HERE; use mpack_writer_init(), mpack_writer_set_context(), mpack_writer_set_flush() and maybe mpack_writer_set_error_handler(); then when ready to send stuff, mpack_writer_flush_message(). First though, test basic string replies.

@@ -35,6 +35,7 @@ static const unsigned MAR_BUF_ALL_EMPTY = (1 << MAR_BUFS) - 1;
 static const unsigned MAR_STATUS_GPA_MASK = 0x00030000;
 
 class server_action;
+class txg1_ingress;
 struct stream_t;
 
 /// @brief Pre-allocated RX data buffer for streaming
@@ -61,10 +62,12 @@ struct rx_chunk {
 
 class hardware {
 public:
-	hardware();
+	explicit hardware(bool enable_txg1 = false);
 	~hardware();
 
-	int run_request(server_action &sa);
+	int run_request(server_action &sa, txg1_ingress *txg1 = nullptr);
+	bool txg1_enabled() const { return _txg1_enabled; }
+	bool fpga_idle();
 
 	/// @brief Set up shared memory, control registers etc; these
 	/// aspects are not client-configurable. If compiled on x86,
@@ -72,7 +75,7 @@ public:
 	void init_mem();
 
 	/// @brief Halt the FSM, interrupting any ongoing sequence and/or readout in progress
-	void halt();
+	void halt(bool discard_pending_rx = true);
 
 	/// @brief Halt and reset all outputs to default values, even
 	/// if the cores are currently running. Activated when an
@@ -84,6 +87,9 @@ public:
 	/// logged on stderr.
 	void halt_and_reset(server_action *sa = nullptr);
 private:
+	const bool _txg1_enabled;
+	void park_txg1(server_action &sa);
+
 	/// @brief Pre-computed 32-bit direct-write words that drive
 	/// every gradient DAC channel to its zero-current code. The
 	/// client must register these via the set_gpa_zero_words RPC

@@ -30,6 +30,7 @@ extern "C" {
 #include <stdexcept>
 
 class hardware;
+class txg1_ingress;
 
 /// @brief handle properties of the stream, like the file descriptor and whether
 /// (TODO: add more if necessary)
@@ -102,7 +103,7 @@ public:
 	/// @brief Getter for the writer object
 	mpack_writer_t *get_writer() { return _wr; }
 	/// @brief Run the request on the hardware, returning a basic error status
-	int process_request();
+	int process_request(txg1_ingress *txg1 = nullptr);
 	/// @brief Finish filling the buffer to reply: include the status messages and anything else left over. Return: TODO
 	ssize_t finish_reply();
 	/// @brief Flush reply buffer to the stream
@@ -143,7 +144,7 @@ private:
 ///@brief Interface manager class, encapsulating the interface logic
 class iface {
 public:
-	iface(unsigned port = 11111);
+	iface(unsigned port = 11111, unsigned max_request_mib = 32);
 
 	/// @brief Set up socket
 	void init(unsigned port = 11111);
@@ -156,6 +157,7 @@ public:
 	~iface();
 private:
 	bool _run_iface = true;
+	const std::size_t _request_limit;
 
 	struct sockaddr_in _address;
 	size_t _addrlen;

@@ -1,5 +1,6 @@
 #include "hardware.hpp"
 #include "iface.hpp"
+#include "txg1_ingress.hpp"
 #include <fcntl.h>
 #include <cmath>
 #include <cassert>
@@ -17,14 +18,18 @@ extern marga_model *mm;
 // #define debug_printf(...) printf(__VA_ARGS__)
 #define debug_printf(...)
 
-hardware::hardware() {
+hardware::hardware(bool enable_txg1) : _txg1_enabled(enable_txg1) {
 	init_mem();
 }
 
 hardware::~hardware() {
 }
 
-int hardware::run_request(server_action &sa) {
+bool hardware::fpga_idle() {
+	return (rd32(_ctrl) & 3) == 0 && (rd32(_exec) >> 24) == MAR_STATE_IDLE;
+}
+
+int hardware::run_request(server_action &sa, txg1_ingress *txg1) {
 	// See whether HW needs to be reconfigured
 	size_t commands_present = sa.command_count();
 	size_t commands_understood = 0;
@@ -123,6 +128,10 @@ int hardware::run_request(server_action &sa) {
 			        " words unchanged.", n, expected_gpa_zero_words);
 			sa.add_warning(t);
 			mpack_write(wr, c_warn);
+		} else if (txg1) {
+			// The transport validated a session-local park profile. Leave
+			// whole-upload calibration intact for the next legacy client.
+			mpack_write(wr, c_ok);
 		} else {
 			_gpa_zero_words.clear();
 			_gpa_zero_words.reserve(n);
@@ -130,6 +139,27 @@ int hardware::run_request(server_action &sa) {
 				_gpa_zero_words.push_back(mpack_node_u32(mpack_node_array_at(gzw, i)));
 			}
 			mpack_write(wr, c_ok);
+		}
+	}
+
+	if (_txg1_enabled) {
+		sa.get_command_and_start_reply("resident_tx_modes", status);
+		if (status == 1) {
+			++commands_understood;
+			mpack_start_map(wr, 2);
+			mpack_write_kv(wr, "version", 1);
+			mpack_write_cstr(wr, "general");
+			mpack_start_map(wr, 5);
+			mpack_write_kv(wr, "protocol", "TXG1");
+			mpack_write_kv(wr, "max_words", uint32_t(txg1_ingress::max_words));
+			mpack_write_kv(wr, "max_frame_words", uint32_t(txg1_ingress::max_frame_words));
+			mpack_write_kv(wr, "min_start_ticks", uint32_t(txg1_ingress::min_start_ticks));
+			mpack_write_cstr(wr, "park_words");
+			mpack_start_array(wr, txg1_ingress::park_words.size());
+			for (const auto word : txg1_ingress::park_words) mpack_write_u32(wr, word);
+			mpack_finish_array(wr);
+			mpack_finish_map(wr);
+			mpack_finish_map(wr);
 		}
 	}
 
@@ -239,6 +269,12 @@ int hardware::run_request(server_action &sa) {
 		++commands_understood;
 		char t[100];
 
+		if (txg1 && !fpga_idle()) {
+			sa.add_error("TXG1 was refused because the FPGA is not idle");
+			mpack_write(wr, c_err);
+			mpack_finish_map(wr);
+			return 0;
+		}
 		// ensure that nothing is currently running; halt if it is
 		auto exec = rd32(_exec);
 		if ((exec >> 24) != MAR_STATE_IDLE) {
@@ -252,13 +288,23 @@ int hardware::run_request(server_action &sa) {
 		// so no new data is arriving — a small idle count suffices.
 		discard_rx();
 
-		const size_t total_bytes_to_copy = mpack_node_bin_size(runs);
+		size_t total_bytes_to_copy = txg1 ? txg1->total() : mpack_node_bin_size(runs);
 		debug_printf("total bytes to copy: %zu\n", total_bytes_to_copy);
-		const char *rundata = (char *)mpack_node_bin_data(runs);
+		const char *rundata = txg1 ? txg1->data() : mpack_node_bin_data(runs);
 		size_t mem_offset = 0;
 
 		// initially fill the marga memory
-		if (total_bytes_to_copy <= MARGA_MEM_SIZE) {
+		txg1_refill_deadline deadline(txg1);
+		const char *txg1_error = nullptr;
+		if (txg1) {
+			const std::vector<uint32_t> fence(MARGA_MEM_SIZE / 4, txg1_ingress::finish);
+			hw_memcpy(_mar_mem, fence.data(), MARGA_MEM_SIZE);
+			for (unsigned buffer : {0, 5, 6, 7, 8, 15, 16}) wr32(_direct, buffer << 24);
+			mem_offset = txg1->prefill_words() * 4;
+			hw_memcpy(_mar_mem, rundata, mem_offset);
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			(void)rd32(_ctrl);
+		} else if (total_bytes_to_copy <= MARGA_MEM_SIZE) {
 			hw_memcpy(_mar_mem, rundata, total_bytes_to_copy);
 			mem_offset += total_bytes_to_copy;
 		} else {
@@ -337,7 +383,12 @@ int hardware::run_request(server_action &sa) {
 			                                  std::ref(rx_stream_error));
 		}
 
-		// start the FSM
+		const auto now = [] {
+			return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count());
+		};
+		// Start the FPGA only after all of the prefill MMIO writes are fenced.
+		if (txg1) deadline.arm(now());
 		wr32(_ctrl, 0x1);
 
 		// main copying and reading loop
@@ -346,6 +397,16 @@ int hardware::run_request(server_action &sa) {
 		int64_t total_pc = 0;
 		size_t last_pc_hw = 0, old_pc = 0;
 		while (not finished) {
+			if (txg1) {
+				if (deadline.expired(now(), mem_offset / 4)) {
+					txg1_error = "TXG1 missed the committed FPGA refill deadline";
+					break;
+				}
+				txg1->poll_frame();
+				if ((txg1_error = txg1->error())) break;
+				total_bytes_to_copy = txg1->total();
+			}
+			const auto sample = txg1 ? now() : 0;
 			uint32_t exec = rd32(_exec);
 			uint32_t state = exec >> 24;
 			size_t pc_hw = (exec & 0xffffff) << 2; // convert to mem offset
@@ -381,17 +442,27 @@ int hardware::run_request(server_action &sa) {
 			total_pc += delta;
 			last_pc_hw = pc_hw;
 
+			if (txg1 && total_pc < 0) {
+				txg1_error = "TXG1 FPGA program counter regressed beyond its start";
+				break;
+			}
 			size_t pc = (size_t)total_pc;
+			if (txg1 && state == MAR_STATE_HALT &&
+			    (!txg1->finalized() || mem_offset != total_bytes_to_copy)) {
+				txg1_error = "TXG1 FPGA reached the pending-instruction FINISH sentinel";
+				break;
+			}
+			if (txg1) deadline.observe(sample, pc / 4);
 			debug_printf("pc_hw %zu, last_pc_hw %zu, pc %zu, delta %ld\n", pc_hw, last_pc_hw, pc, (long)delta);
 
-			size_t total_bytes_remaining = total_bytes_to_copy - mem_offset;
+			size_t total_bytes_remaining = (txg1 ? txg1->available() : total_bytes_to_copy) - mem_offset;
 			int bytes_to_copy = 0;
 			if (total_bytes_remaining != 0) {
 				// check whether data needs copying in this round
 				//
 				// -max_backtrack to keep a buffer zone of un-copied
 				// instructions before PC location
-				bytes_to_copy = pc - mem_offset + MARGA_MEM_SIZE - max_backtrack;
+				bytes_to_copy = pc - mem_offset + MARGA_MEM_SIZE - max_backtrack - (txg1 ? 4 : 0);
 				if (bytes_to_copy > (int)total_bytes_remaining) {
 					bytes_to_copy = total_bytes_remaining;
 				}
@@ -406,7 +477,28 @@ int hardware::run_request(server_action &sa) {
 				size_t local_mem_offset = mem_offset & MARGA_MEM_MASK;
 
 				// check whether this copy will wrap
-				if (local_mem_offset + bytes_to_copy > MARGA_MEM_SIZE) { // wrapping: copy in two parts
+				if (txg1) {
+					const auto store = [this](std::size_t ordinal, uint32_t word) {
+						wr32(reinterpret_cast<volatile uint32_t *>(_mar_mem + ((ordinal * 4) & MARGA_MEM_MASK)), word);
+					};
+					const auto fence = [this] {
+						std::atomic_thread_fence(std::memory_order_seq_cst);
+						(void)rd32(_ctrl);
+					};
+					const auto first = mem_offset / 4;
+					const auto end = (mem_offset + bytes_to_copy) / 4;
+					if (!txg1->finalized() || end < total_bytes_to_copy / 4) {
+						store(end, txg1_ingress::finish);
+						fence();
+					}
+					// Replace the old sentinel last, after all following words are visible.
+					for (auto ordinal = end; ordinal > first + 1; --ordinal)
+						store(ordinal - 1, txg1->word(ordinal - 1));
+					fence();
+					store(first, txg1->word(first));
+					fence();
+					mem_offset += bytes_to_copy;
+				} else if (local_mem_offset + bytes_to_copy > MARGA_MEM_SIZE) { // wrapping: copy in two parts
 					int first_bytes = MARGA_MEM_SIZE - local_mem_offset;
 					int second_bytes = bytes_to_copy - first_bytes;
 					hw_memcpy(_mar_mem + local_mem_offset,
@@ -487,13 +579,17 @@ int hardware::run_request(server_action &sa) {
 			++execution_loops;
 		}
 
-		// gracefully reset the FSM if no errors occurred
-		if (finished) {
+		if (txg1) {
+			// Stop and disable newly arriving Rx, but keep the valid FIFO
+			// prefix for the final drain. Park never reasserts RUN.
+			halt(false);
+			park_txg1(sa);
+		} else if (finished) {
 			wr32(_ctrl, 0x0);
-			// emergency halt the FSM and reset the hardware
 		} else {
 			halt_and_reset(&sa);
 		}
+		if (txg1_error) sa.add_error(txg1_error);
 
 		// final buffer and gradient status checks
 		buf_full = buf_full | rd32(_buf_full);
@@ -540,9 +636,11 @@ int hardware::run_request(server_action &sa) {
 		// FIFOs, then read them out.  The CIC drain time is bounded
 		// by decimation_rate * cic_stages / clock_freq; 2 ms is
 		// conservative for all practical configurations.
-		std::this_thread::sleep_for(std::chrono::milliseconds(2));
-		while (read_rx(active_chunk->rx0_i, active_chunk->rx0_q,
-		               active_chunk->rx1_i, active_chunk->rx1_q)) {}
+		if (!txg1 || fpga_idle()) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			while (read_rx(active_chunk->rx0_i, active_chunk->rx0_q,
+			               active_chunk->rx1_i, active_chunk->rx1_q)) {}
+		}
 
 		if (rx_streaming) {
 			// Push final chunk if it has data
@@ -553,9 +651,15 @@ int hardware::run_request(server_action &sa) {
 				rx_stream_cv.notify_one();
 			}
 			// Signal thread to finish and wait
-			rx_stream_done.store(true);
+			{
+				std::lock_guard<std::mutex> lock(rx_stream_mtx);
+				rx_stream_done.store(true);
+			}
 			rx_stream_cv.notify_one();
 			rx_streaming_thread.join();
+			if (txg1 && finished && rx_stream_error.load() != mpack_ok)
+				sa.add_error(std::string("TXG1 final Rx send failed: ") +
+				             mpack_error_to_string(rx_stream_error.load()));
 
 			sprintf(t, "rx chunk pool: size=%zu, low watermark=%zu, empty count=%u",
 			        rx_chunk_pool_size, pool_low_watermark, pool_empty_count);
@@ -581,8 +685,6 @@ int hardware::run_request(server_action &sa) {
 			sprintf(t, "GPAs not idle at the end of sequence");
 			sa.add_warning(t);
 		}
-
-		// halt();
 
 		// encode the RX replies
 		if (rx_streaming) {
@@ -769,7 +871,7 @@ void hardware::init_mem() {
 	_mar_mem = reinterpret_cast<volatile char *>(_mar_base + MARGA_SIZE / 2 / 4);
 }
 
-void hardware::halt() {
+void hardware::halt(bool discard_pending_rx) {
 	// Assert halt (stop_fsm = bit 1).  Keep run_fsm (bit 0) clear so
 	// that HALT state will transition to IDLE once we get there.
 	wr32(_ctrl, 0x2);
@@ -810,8 +912,25 @@ void hardware::halt() {
 		++k;
 	}
 
-	// Empty RX FIFOs (do this last)
-	discard_rx();
+	// Legacy stop discards stale samples. TXG1 drains after parking.
+	if (discard_pending_rx) discard_rx();
+}
+
+void hardware::park_txg1(server_action &sa) {
+	if (!fpga_idle()) {
+		sa.add_error("TXG1 did not reach idle for gradient park");
+		return;
+	}
+	for (unsigned buffer : {5, 6, 7, 8, 15, 16}) wr32(_direct, buffer << 24);
+	// Enable GPA-FHDO at divider 4 and strobe on the LSB write only.
+	wr32(_direct, 0x12);
+	(void)rd32(_ctrl);
+	for (const auto word : txg1_ingress::park_words) {
+		if (!write_gpa_word_direct(word)) {
+			sa.add_error("TXG1 gradient serializer did not confirm idle during software park");
+			break;
+		}
+	}
 }
 
 void hardware::halt_and_reset(server_action *sa) {
