@@ -10,6 +10,30 @@ specifically the [Using MaRCoS](https://github.com/vnegnev/marcos_extras/wiki/us
 and [MaRCoS internals](https://github.com/vnegnev/marcos_extras/wiki/marcos_internals)
 pages, for background.
 
+## Experimental Tx streaming (TXG1)
+
+The TXG1 client starts execution after the server verifies a startup prefix.
+It can send later instructions while it receives raw I/Q data. From the
+repository root, install the client from this branch in your Python environment.
+
+```sh
+python -m pip install -e ./client
+```
+
+- Use `marcos_client.tx_stream.query_txg1()` to check server capability and
+  idle state on a status connection.
+- Use `marcos_client.tx_stream.run_txg1()` on a dedicated run connection.
+  Supply the entire program, or supply a startup prefix and an iterable of
+  later pieces. Pass the expected I/Q counts so the client can check receive
+  completeness. Use `on_rx` to consume raw samples and `cancel` to request Stop.
+- Use `marcos_client.incremental.plan_incremental()` to produce instruction
+  pieces and get conservative estimates of their size and timing. Use the
+  existing whole-program compiler when a valid split cannot be proved.
+
+The `Experiment` example below uses the established whole-upload path. The
+[TXG1 guide](../docs/txg1.md) describes the separate streaming API, compatible
+server configuration, and offline checks.
+
 ## Installation
 
 The package supports Python 3.12 through 3.14. Install it and its runtime
@@ -43,8 +67,3 @@ variables, or another configuration source.
 Creating an `Experiment` opens a connection to the configured MaRCoS server.
 See the [examples](https://github.com/marcos-mri/marcos/tree/main/client/examples)
 and the MaRCoS wiki for sequence construction and execution examples.
-
-## Experimental instruction streaming
-
-The [TXG1 guide](../docs/txg1.md) documents the compatible server, the
-standalone Python transport, and the incremental compiler.

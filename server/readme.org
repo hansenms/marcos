@@ -6,6 +6,24 @@ This handles communication between the [[https://github.com/vnegnev/marcos_clien
 
 Utilises the [[https://github.com/ludocode/mpack][MPack]] C library for server-client communications via the msgpack protocol.
 
+* Experimental Tx streaming (TXG1)
+
+Build the server from this branch using the source build below. The server
+supports both complete uploads and TXG1. TXG1 sends ordered Rx while later
+instructions are still arriving. The current implementation is opt-in for
+reviewed deterministic programs on the supported GPA-FHDO configuration.
+
+| Option | Effect |
+|--------+--------|
+| =--experimental-txg1-gpa-fhdo= | Advertises and enables TXG1 on the compatible board. |
+| =--max-request-mib N= | Sets the whole-upload request limit, including MessagePack framing. The default is 32 MiB. Supported values range from 32 to 160 MiB. |
+
+Use the [[file:../docs/txg1.md][TXG1 guide]] for capabilities, Ready and Start,
+the instruction and Rx formats, and the offline checks. The loopback test uses
+synthetic FPGA I/O and exercises both transfer modes without a Red Pitaya.
+The portable build still needs hardware qualification. The software stop path
+and the separate FPGA gradient watchdog have different failure coverage.
+
 * Distribution model
 
 =marcos_server= is a C++ binary that runs *on the Red Pitaya*. It is never imported by Python — a consumer copies the binary onto the board and runs it. The default consumer reference is therefore a **pinned, prebuilt binary artifact** rather than a from-source compile:
