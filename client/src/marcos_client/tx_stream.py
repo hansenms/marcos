@@ -1,8 +1,8 @@
-"""TXG1 transport for a single deterministic MaRCoS instruction stream.
+"""TX streaming transport for a single deterministic MaRCoS instruction stream.
 
 This module handles raw instructions and raw I/Q. The caller configures
 the acquisition, chooses a board-appropriate startup reserve and performs
-any scaling, window assembly or file writes. TXG1's Ready reply confirms
+any scaling, window assembly or file writes. The Ready reply confirms
 protocol admission, not physical readiness or safe output limits.
 """
 
@@ -35,19 +35,19 @@ _MAX_RX_BUFFER = 80 * 1024**2
 _END_OF_PRODUCER = object()
 
 
-class Txg1Error(RuntimeError):
-    """The TXG1 exchange could not be completed."""
+class TxStreamError(RuntimeError):
+    """The TX streaming exchange could not be completed."""
 
 
-class Txg1Rejected(Txg1Error):
+class TxStreamRejected(TxStreamError):
     """The session was refused before the client sent Start."""
 
 
-class Txg1Cancelled(Txg1Error):
+class TxStreamCancelled(TxStreamError):
     """The caller canceled the session before the client sent Start."""
 
 
-class Txg1Incomplete(Txg1Error):
+class TxStreamIncomplete(TxStreamError):
     """Start may have reached MaRCoS, but no valid terminal was accepted."""
 
     def __init__(self, message, run_id, verified_pairs):
@@ -57,7 +57,7 @@ class Txg1Incomplete(Txg1Error):
 
 
 @dataclass(frozen=True)
-class Txg1Capabilities:
+class TxStreamCapabilities:
     max_words: int
     max_frame_words: int
     min_start_ticks: int
@@ -71,19 +71,19 @@ class Txg1Capabilities:
                 or not isinstance(self.park_words, tuple) or len(self.park_words) != 4
                 or any(type(word) is not int or not 0 <= word < 2**32 for word in self.park_words)
                 or type(self.idle) is not bool):
-            raise ValueError('Invalid TXG1 capabilities.')
+            raise ValueError('Invalid TX streaming capabilities.')
 
 
 @dataclass(frozen=True)
-class Txg1Ready:
+class TxStreamReady:
     run_id: str
     admitted_words: int
     programmed_ticks: int
 
 
 @dataclass(frozen=True)
-class Txg1Result:
-    ready: Txg1Ready
+class TxStreamResult:
+    ready: TxStreamReady
     rx_chunks: int
     verified_pairs: tuple[int, int]
     replies: dict
@@ -98,7 +98,7 @@ class Txg1Result:
 
 def _timeout(seconds):
     if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0:
-        raise ValueError('TXG1 timeouts must be positive finite seconds.')
+        raise ValueError('TX streaming timeouts must be positive finite seconds.')
     return seconds
 
 
@@ -110,17 +110,17 @@ def _packet_body(packet):
     if (not isinstance(packet, list) or len(packet) != 6 or packet[:4] != [128, 1, 0, _VERSION]
             or any(type(value) is not int for value in packet[:4])
             or not isinstance(packet[4], dict) or not isinstance(packet[5], dict)):
-        raise Txg1Error('Invalid MaRCoS reply.')
+        raise TxStreamError('Invalid MaRCoS reply.')
     replies, status = packet[4:]
     for level in ('errors', 'warnings', 'infos'):
         if level in status and (not isinstance(status[level], list)
                                 or not all(isinstance(item, str) for item in status[level])):
-            raise Txg1Error('Invalid MaRCoS status messages.')
+            raise TxStreamError('Invalid MaRCoS status messages.')
     return replies, status
 
 
-def query_txg1(sock: socket.socket, *, timeout=2.0) -> Txg1Capabilities:
-    """Read TXG1 limits and FPGA idle on a fresh connected status socket.
+def query_tx_stream(sock: socket.socket, *, timeout=2.0) -> TxStreamCapabilities:
+    """Read TX streaming limits and FPGA idle on a fresh connected status socket.
 
     The caller closes this socket and opens a separate run connection. This
     status observation does not reserve the board. Ready checks idle again.
@@ -136,40 +136,40 @@ def query_txg1(sock: socket.socket, *, timeout=2.0) -> Txg1Capabilities:
             sock.settimeout(remaining)
             data = sock.recv(4096)
             if not data:
-                raise Txg1Rejected('MaRCoS closed before reporting TXG1 capabilities.')
+                raise TxStreamRejected('MaRCoS closed before reporting TX streaming capabilities.')
             decoder.feed(data)
             packet = next(decoder, None)
             if packet is not None:
                 break
         else:
-            raise TimeoutError('Timed out reading MaRCoS TXG1 capabilities.')
+            raise TimeoutError('Timed out reading MaRCoS TX streaming capabilities.')
         replies, status = _packet_body(packet)
         if status.get('errors'):
-            raise Txg1Rejected('MaRCoS did not report TXG1 capabilities.')
+            raise TxStreamRejected('MaRCoS did not report TX streaming capabilities.')
         modes = replies.get('resident_tx_modes')
         general = modes.get('general') if isinstance(modes, dict) and modes.get('version') == 1 else None
-        if not isinstance(general, dict) or general.get('protocol') != 'TXG1':
-            raise Txg1Rejected('MaRCoS does not advertise TXG1.')
+        if not isinstance(general, dict) or general.get('protocol') != 'TXS1':
+            raise TxStreamRejected('MaRCoS does not advertise TX streaming.')
         registers, rx_state = replies.get('regstatus'), replies.get('regrd')
         if (not isinstance(registers, list) or not registers or type(registers[0]) is not int
                 or type(rx_state) is not int or not isinstance(general.get('park_words'), list)):
-            raise Txg1Rejected('MaRCoS reported an invalid TXG1 board state.')
+            raise TxStreamRejected('MaRCoS reported an invalid TX streaming board state.')
         try:
-            return Txg1Capabilities(general.get('max_words'), general.get('max_frame_words'),
+            return TxStreamCapabilities(general.get('max_words'), general.get('max_frame_words'),
                                     general.get('min_start_ticks'), tuple(general['park_words']),
                                     registers[0] >> 24 == 0 and rx_state & 3 == 0)
         except ValueError as error:
-            raise Txg1Rejected('MaRCoS reported invalid TXG1 limits.') from error
+            raise TxStreamRejected('MaRCoS reported invalid TX streaming limits.') from error
     finally:
         sock.settimeout(previous)
 
 
 def _aligned(payload):
     if not isinstance(payload, (bytes, bytearray, memoryview)):
-        raise TypeError('TXG1 instruction pieces must be bytes-like.')
+        raise TypeError('TX streaming instruction pieces must be bytes-like.')
     payload = bytes(payload)
     if not payload or len(payload) % 4:
-        raise ValueError('TXG1 instruction pieces must contain aligned little-endian words.')
+        raise ValueError('TX streaming instruction pieces must contain aligned little-endian words.')
     return payload
 
 
@@ -186,7 +186,7 @@ def _has_finish(payload, end=None):
 def _rx_packet(packet, index):
     if (type(packet[1]) is not int or packet[1] != index or not isinstance(packet[2], dict)
             or set(packet[2]) - {'rx0_i', 'rx0_q', 'rx1_i', 'rx1_q'}):
-        raise Txg1Error('Invalid TXG1 receive chunk index or channel names.')
+        raise TxStreamError('Invalid TX streaming receive chunk index or channel names.')
     samples = packet[2]
     counts = []
     for lane in (0, 1):
@@ -194,10 +194,10 @@ def _rx_packet(packet, index):
         if ((f'rx{lane}_i' in samples) != (f'rx{lane}_q' in samples)
                 or not isinstance(i, list) or not isinstance(q, list) or len(i) != len(q)
                 or any(type(value) is not int or not -2**31 <= value < 2**32 for data in (i, q) for value in data)):
-            raise Txg1Error('Invalid TXG1 receive I/Q samples.')
+            raise TxStreamError('Invalid TX streaming receive I/Q samples.')
         counts.append(len(i))
     if not sum(counts):
-        raise Txg1Error('MaRCoS sent an empty TXG1 receive chunk.')
+        raise TxStreamError('MaRCoS sent an empty TX streaming receive chunk.')
     return samples, counts
 
 
@@ -219,7 +219,7 @@ class _Session:
     def _send(self, packet):
         with self.write_lock:
             if self.done.is_set() or self.cancel.is_set():
-                raise Txg1Cancelled('TXG1 instruction production canceled.')
+                raise TxStreamCancelled('TX streaming instruction production canceled.')
             self.sock.sendall(packet)
 
     def data(self, payload):
@@ -227,7 +227,7 @@ class _Session:
             raise ValueError('FINISH must be the last instruction and is sent as FINL.')
         limit = self.capacity - 1 if self.start_attempted else min(self.capacity - 1, self.admission)
         if self.offset + len(payload) // 4 > limit:
-            raise ValueError('TXG1 instruction data exceed the word limit.')
+            raise ValueError('TX streaming instruction data exceed the word limit.')
         size = self.caps.max_frame_words * 4
         for start in range(0, len(payload), size):
             part = payload[start:start + size]
@@ -238,7 +238,7 @@ class _Session:
     def finish(self):
         with self.write_lock:
             if self.done.is_set() or self.cancel.is_set():
-                raise Txg1Cancelled('TXG1 instruction production canceled.')
+                raise TxStreamCancelled('TX streaming instruction production canceled.')
             self.sock.sendall(_FRAME.pack(b'FINL', self.offset, 0))
             self.offset += 1
             self.finalized = True
@@ -247,19 +247,19 @@ class _Session:
         data = bytearray()
         while len(data) < size:
             if self.cancel.is_set():
-                raise Txg1Cancelled('TXG1 canceled while waiting for Ready.')
+                raise TxStreamCancelled('TX streaming canceled while waiting for Ready.')
             remaining = deadline - monotonic()
             if remaining <= 0:
-                raise Txg1Rejected('MaRCoS did not send Ready before the timeout.')
+                raise TxStreamRejected('MaRCoS did not send Ready before the timeout.')
             if select([self.sock], [], [], min(.05, remaining))[0]:
                 block = self.sock.recv(size - len(data))
                 if not block:
-                    raise Txg1Rejected('MaRCoS closed before completing Ready.')
+                    raise TxStreamRejected('MaRCoS closed before completing Ready.')
                 data.extend(block)
         return data
 
     def handshake(self, startup, precompiled, timeout, on_ready):
-        self._send(_BEGIN.pack(b'TXG1', self.run_token, self.capacity, self.admission, *self.caps.park_words))
+        self._send(_BEGIN.pack(b'TXS1', self.run_token, self.capacity, self.admission, *self.caps.park_words))
         self.data(startup[:-4] if precompiled else startup)
         if precompiled:
             self.finish()
@@ -268,16 +268,16 @@ class _Session:
         if magic == b'ERRG':
             size, = struct.unpack('>I', self._read_exact(4, end))
             if not 1 <= size <= 2048:
-                raise Txg1Rejected('MaRCoS sent an invalid TXG1 refusal.')
-            raise Txg1Rejected(self._read_exact(size, end).decode('utf-8', errors='replace'))
+                raise TxStreamRejected('MaRCoS sent an invalid TX streaming refusal.')
+            raise TxStreamRejected(self._read_exact(size, end).decode('utf-8', errors='replace'))
         if magic != b'RDYG':
-            raise Txg1Rejected('MaRCoS did not confirm the requested TXG1 prefix.')
+            raise TxStreamRejected('MaRCoS did not confirm the requested TX streaming prefix.')
         token, words, ticks = _READY.unpack(self._read_exact(_READY.size, end))
         partial_prefill = not precompiled or self.admission > _MAX_PREFILL_WORDS
         if (token != self.run_token or words != self.admission
                 or (partial_prefill and ticks < self.caps.min_start_ticks)):
-            raise Txg1Rejected('MaRCoS Ready did not confirm this run and its starting reserve.')
-        ready = Txg1Ready(token.hex(), words, ticks)
+            raise TxStreamRejected('MaRCoS Ready did not confirm this run and its starting reserve.')
+        ready = TxStreamReady(token.hex(), words, ticks)
         if on_ready is not None:
             on_ready(ready)
         if self.cancel.is_set():
@@ -285,7 +285,7 @@ class _Session:
                 self.sock.sendall(_FRAME.pack(b'CANC', 0, 0))
             except OSError:
                 self.close_write()
-            raise Txg1Cancelled('TXG1 canceled before Start.')
+            raise TxStreamCancelled('TX streaming canceled before Start.')
         # If sendall fails, the server may still have received Start.
         self.start_attempted = True
         self.sock.sendall(b'STRT' + token)
@@ -300,15 +300,15 @@ class _Session:
                 payload = _aligned(block)
                 if payload.endswith(_FINISH):
                     if next(pieces, _END_OF_PRODUCER) is not _END_OF_PRODUCER:
-                        raise ValueError('TXG1 producer emitted more data after FINISH.')
+                        raise ValueError('TX streaming producer emitted more data after FINISH.')
                     if payload[:-4]:
                         self.data(payload[:-4])
                     self.finish()
                     return
                 self.data(payload)
             if not self.done.is_set() and not self.cancel.is_set():
-                raise ValueError('TXG1 producer ended without FINISH.')
-        except Txg1Cancelled:
+                raise ValueError('TX streaming producer ended without FINISH.')
+        except TxStreamCancelled:
             return
         except Exception as error:
             self.producer_error = error
@@ -353,7 +353,7 @@ class _Session:
             while not self.done.is_set():
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    raise TimeoutError('Timed out waiting for TXG1 receive data.')
+                    raise TimeoutError('Timed out waiting for TX streaming receive data.')
                 if not select([self.sock], [], [], min(.1, remaining))[0]:
                     continue
                 data = self.sock.recv(_READ_SIZE)
@@ -378,7 +378,7 @@ class _Session:
                     total = [old + received for old, received in zip(self.counts, counts, strict=True)]
                     if expected_pairs is not None and any(got > expected for got, expected in
                                                           zip(total, expected_pairs, strict=True)):
-                        raise Txg1Error('MaRCoS sent more TXG1 receive pairs than expected.')
+                        raise TxStreamError('MaRCoS sent more TX streaming receive pairs than expected.')
                     self.counts = total
                     if on_rx is not None:
                         on_rx(index, samples)
@@ -386,34 +386,34 @@ class _Session:
                     continue
                 replies, status = _packet_body(reply)
                 if not {'run_seq', 'set_gpa_zero_words'} <= replies.keys():
-                    raise Txg1Error('The TXG1 terminal reply omitted a run result.')
+                    raise TxStreamError('The TX streaming terminal reply omitted a run result.')
                 with self.write_lock:
                     self.done.set()
                     local_errors = []
                     if any(type(replies[key]) is not int or replies[key] != 0
                            for key in ('run_seq', 'set_gpa_zero_words')):
-                        local_errors.append('MaRCoS rejected the TXG1 run or gradient park settings.')
+                        local_errors.append('MaRCoS rejected the TX streaming run or gradient park settings.')
                     if not status.get('errors'):
                         if not self.finalized:
                             local_errors.append('MaRCoS reported success before the client finished the program.')
                         if expected_pairs is not None and tuple(self.counts) != expected_pairs:
                             local_errors.append('MaRCoS reported success with an incomplete receive count.')
                     if self.producer_error is not None:
-                        local_errors.append(f'TXG1 instruction producer failed: {self.producer_error}')
-                    return Txg1Result(ready, index, tuple(self.counts), replies, status, tuple(local_errors))
+                        local_errors.append(f'TX streaming instruction producer failed: {self.producer_error}')
+                    return TxStreamResult(ready, index, tuple(self.counts), replies, status, tuple(local_errors))
         detail = self.producer_error or self.control_error
         suffix = f' {detail}' if detail is not None else ''
-        raise Txg1Error(f'MaRCoS closed before a TXG1 terminal reply.{suffix}')
+        raise TxStreamError(f'MaRCoS closed before a TX streaming terminal reply.{suffix}')
 
 
-def run_txg1(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] | None = None,
-             capacity_words: int | None = None, capabilities: Txg1Capabilities | None = None,
-             park_words: tuple[int, int, int, int] = _PARK_WORDS,
-             expected_pairs: tuple[int, int] | None = None,
-             on_rx: Callable[[int, dict[str, list[int]]], None] | None = None,
-             cancel: Event | None = None, on_ready: Callable[[Txg1Ready], None] | None = None,
-             send_timeout=2.0, ready_timeout=10.0, receive_timeout=30.0) -> Txg1Result:
-    """Run one TXG1 acquisition on a fresh TCP socket after configuring the board.
+def run_tx_stream(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] | None = None,
+                  capacity_words: int | None = None, capabilities: TxStreamCapabilities | None = None,
+                  park_words: tuple[int, int, int, int] = _PARK_WORDS,
+                  expected_pairs: tuple[int, int] | None = None,
+                  on_rx: Callable[[int, dict[str, list[int]]], None] | None = None,
+                  cancel: Event | None = None, on_ready: Callable[[TxStreamReady], None] | None = None,
+                  send_timeout=2.0, ready_timeout=10.0, receive_timeout=30.0) -> TxStreamResult:
+    """Run one TX streaming acquisition on a fresh TCP socket after configuring the board.
 
     For a complete precompiled program, pass its bytes including the final
     FINISH as ``startup``. To overlap production and execution, pass exactly
@@ -423,13 +423,13 @@ def run_txg1(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] | Non
     FINISH. A caller-owned socket is used once and never retried. The function
     releases its write side on return. The caller closes the socket. The
     caller's ``park_words`` must match the negotiated configuration. The
-    default values match the original TXG1 GPA-FHDO configuration.
+    default values match the original TX streaming GPA-FHDO configuration.
 
     ``on_ready(ready)`` runs before Start. ``on_rx(index, samples)`` runs on
     the caller's thread and receives contiguous, validated raw I/Q chunks.
     Optional ``expected_pairs`` gives exact expected counts for Rx0 and Rx1.
     A valid terminal with errors, including a confirmed Cancel, returns a
-    result with ``completed`` false. ``Txg1Incomplete`` means Start may have
+    result with ``completed`` false. ``TxStreamIncomplete`` means Start may have
     reached MaRCoS, with no valid terminal. Reconcile idle before any new run.
     Cancel is also checked while waiting for Ready. A long-running producer
     should check the same event to release its own resources promptly.
@@ -439,31 +439,31 @@ def run_txg1(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] | Non
     precompiled = tail is None
     if precompiled:
         if not startup.endswith(_FINISH) or _has_finish(startup, len(startup) - 4):
-            raise ValueError('A precompiled TXG1 program needs a single final FINISH.')
+            raise ValueError('A precompiled TX streaming program needs a single final FINISH.')
     elif _has_finish(startup):
-        raise ValueError('A partial TXG1 startup prefix must omit FINISH.')
+        raise ValueError('A partial TX streaming startup prefix must omit FINISH.')
     admission = len(startup) // 4
     if capacity_words is None and precompiled:
         capacity_words = admission
-    caps = capabilities if capabilities is not None else Txg1Capabilities(
+    caps = capabilities if capabilities is not None else TxStreamCapabilities(
         _MAX_WORDS, _MAX_FRAME_WORDS, _MIN_START_TICKS, _PARK_WORDS, True)
-    if not isinstance(caps, Txg1Capabilities):
-        raise TypeError('Expected TXG1 capabilities from query_txg1.')
+    if not isinstance(caps, TxStreamCapabilities):
+        raise TypeError('Expected TX streaming capabilities from query_tx_stream.')
     if park_words != caps.park_words:
-        raise Txg1Rejected('The configured gradient park words differ from the TXG1 endpoint.')
+        raise TxStreamRejected('The configured gradient park words differ from the TX streaming endpoint.')
     if (type(capacity_words) is not int or not 2 <= admission <= capacity_words <= caps.max_words
             or not precompiled and admission == capacity_words):
-        raise ValueError('Invalid TXG1 startup or capacity word count.')
+        raise ValueError('Invalid TX streaming startup or capacity word count.')
     if expected_pairs is not None and (not isinstance(expected_pairs, tuple) or len(expected_pairs) != 2
                                        or any(type(n) is not int or n < 0 for n in expected_pairs)):
         raise ValueError('Expected receive counts must be two nonnegative integers.')
     if not caps.idle:
-        raise Txg1Rejected('MaRCoS reported that the FPGA was busy.')
+        raise TxStreamRejected('MaRCoS reported that the FPGA was busy.')
     for timeout in (send_timeout, ready_timeout, receive_timeout):
         _timeout(timeout)
     session = _Session(sock, caps, capacity_words, admission, cancel if cancel is not None else Event())
     if session.cancel.is_set():
-        raise Txg1Cancelled('TXG1 canceled before beginning the session.')
+        raise TxStreamCancelled('TX streaming canceled before beginning the session.')
     previous = sock.gettimeout()
     workers = []
     sock.settimeout(send_timeout)
@@ -474,17 +474,17 @@ def run_txg1(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] | Non
         if not precompiled:
             tasks.append((session.produce, (tail,)))
         for target, args in tasks:
-            worker = Thread(target=target, args=args, name=f'TXG1 {target.__name__}', daemon=True)
+            worker = Thread(target=target, args=args, name=f'TX streaming {target.__name__}', daemon=True)
             worker.start()
             workers.append(worker)
         return session.receive(ready, packets, on_rx, expected_pairs)
     except Exception as error:
         if session.start_attempted:
-            raise Txg1Incomplete(f'TXG1 outcome is unconfirmed after Start. {error}',
+            raise TxStreamIncomplete(f'TX streaming outcome is unconfirmed after Start. {error}',
                                  session.run_token.hex(), tuple(session.counts)) from error
-        if isinstance(error, (Txg1Rejected, Txg1Cancelled)):
+        if isinstance(error, (TxStreamRejected, TxStreamCancelled)):
             raise
-        raise Txg1Rejected(str(error)) from error
+        raise TxStreamRejected(str(error)) from error
     finally:
         session.done.set()
         session.close_write()

@@ -15,10 +15,10 @@
 
 #include "iface.hpp"
 
-// TXG1 uses network-order frame headers and little-endian Marga words.
+// TXS1 uses network-order frame headers and little-endian Marga words.
 // The experimental digital transport does not qualify gradient, RF, or
 // coil-current limits for a scanner.
-class txg1_ingress {
+class tx_stream_ingress {
 public:
     static constexpr std::size_t max_words = 16 * 1024 * 1024;
     static constexpr std::size_t max_frame_words = 16384;
@@ -29,21 +29,21 @@ public:
         0x00088000, 0x00098000, 0x000a8000, 0x000b8000
     };
 
-    explicit txg1_ingress(int socket) : fd(socket) {}
+    explicit tx_stream_ingress(int socket) : fd(socket) {}
 
     void admit() {
         std::array<char, 44> begin{};
         read_exact(begin.data(), begin.size());
-        if (std::memcmp(begin.data(), "TXG1", 4))
-            throw std::runtime_error("Invalid TXG1 run header");
+        if (std::memcmp(begin.data(), "TXS1", 4))
+            throw std::runtime_error("Invalid TX streaming run header");
         std::memcpy(run_id.data(), begin.data() + 4, run_id.size());
         capacity = decode(begin.data() + 20);
         admission = decode(begin.data() + 24);
         if (capacity < 2 || capacity > max_words || admission < 2 || admission > capacity)
-            throw std::runtime_error("Invalid TXG1 capacity or startup word count");
+            throw std::runtime_error("Invalid TX streaming capacity or startup word count");
         for (std::size_t axis = 0; axis < park_words.size(); ++axis)
             if (decode(begin.data() + 28 + 4 * axis) != park_words[axis])
-                throw std::runtime_error("TXG1 park words do not match the GPA-FHDO configuration");
+                throw std::runtime_error("TX streaming park words do not match the GPA-FHDO configuration");
         words.reset(new char[capacity * 4]);
         ticks.reserve(capacity + 1);
         ticks.push_back(0);
@@ -55,7 +55,7 @@ public:
         }
         if (failure) throw std::runtime_error(failure);
         if ((!is_final || staged > max_prefill_words) && ticks[prefill_words()] < min_start_ticks)
-            throw std::runtime_error("TXG1 startup prefix has insufficient verified execution time");
+            throw std::runtime_error("TX streaming startup prefix has insufficient verified execution time");
     }
 
     void ready() {
@@ -71,13 +71,13 @@ public:
         if (!std::memcmp(start.data(), "CANC", 4)) {
             read_exact(start.data() + 4, 8);
             if (!decode(start.data() + 4) && !decode(start.data() + 8))
-                throw std::runtime_error("TXG1 Cancel received while Ready");
+                throw std::runtime_error("TX streaming Cancel received while Ready");
         }
         if (std::memcmp(start.data(), "STRT", 4))
-            throw std::runtime_error("TXG1 requires a matching explicit Start");
+            throw std::runtime_error("TX streaming requires a matching explicit Start");
         read_exact(start.data() + 4, run_id.size());
         if (std::memcmp(start.data() + 4, run_id.data(), run_id.size()))
-            throw std::runtime_error("TXG1 Start token did not match Ready");
+            throw std::runtime_error("TX streaming Start token did not match Ready");
         starting = false;
         last_frame = clock::now();
     }
@@ -100,7 +100,7 @@ public:
     void poll_frame() {
         if (failure) return;
         if (clock::now() - last_frame >= lease) {
-            failure = "TXG1 host activity timed out";
+            failure = "TX streaming host activity timed out";
             return;
         }
         if (header_used != header.size()) {
@@ -114,7 +114,7 @@ public:
                 return;
             }
             if (!std::memcmp(header.data(), "CANC", 4) && !next && !count) {
-                failure = "TXG1 Cancel received";
+                failure = "TX streaming Cancel received";
                 return;
             }
             if (!std::memcmp(header.data(), "FINL", 4) && !count && !is_final &&
@@ -131,7 +131,7 @@ public:
             if (std::memcmp(header.data(), "DATA", 4) || is_final || next != staged ||
                 !count || count > max_frame_words || count > limit - staged ||
                 count >= capacity - staged) {
-                failure = "TXG1 frame is invalid or outside the contiguous run capacity";
+                failure = "TX streaming frame is invalid or outside the contiguous run capacity";
                 return;
             }
             frame_words = count;
@@ -141,7 +141,7 @@ public:
         for (std::size_t index = staged; index < staged + frame_words; ++index) {
             const auto instruction = word(index);
             if (!valid(instruction)) {
-                failure = "TXG1 program contains an unsupported instruction or output";
+                failure = "TX streaming program contains an unsupported instruction or output";
                 return;
             }
             const auto elapsed = instruction >> 24 == 2 ? (instruction & 0xFFFFFF) + 3 : 1;
@@ -231,7 +231,7 @@ private:
             time_left = std::chrono::duration_cast<std::chrono::milliseconds>(
                 begin + handshake_time - clock::now()).count();
         }
-        throw std::runtime_error("TXG1 setup did not receive data before its timeout");
+        throw std::runtime_error("TX streaming setup did not receive data before its timeout");
     }
 
     void read_exact(char *buffer, std::size_t count) {
@@ -247,8 +247,8 @@ private:
     void read_some(char *buffer, std::size_t count, std::size_t &used) {
         const auto n = recv(fd, buffer + used, std::min<std::size_t>(count - used, 16384), MSG_DONTWAIT);
         if (n > 0) used += std::size_t(n);
-        else if (!n) failure = "TXG1 connection closed";
-        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) failure = "TXG1 input failed";
+        else if (!n) failure = "TX streaming connection closed";
+        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) failure = "TX streaming input failed";
     }
 
     static void send_exact(int fd, const char *buffer, std::size_t count) {
@@ -257,7 +257,7 @@ private:
             const auto n = send(fd, buffer + sent, count - sent, MSG_NOSIGNAL);
             if (n > 0) sent += std::size_t(n);
             else if (n >= 0 || errno != EINTR)
-                throw std::runtime_error("TXG1 output failed");
+                throw std::runtime_error("TX streaming output failed");
         }
     }
 };
@@ -265,9 +265,9 @@ private:
 // Conservative bound from the committed prefix, independent of how much
 // validated input is waiting in ARM RAM. Once armed, the sentinel remains
 // the hardware fallback if the server misses its polling budget.
-class txg1_refill_deadline {
+class tx_stream_refill_deadline {
 public:
-    explicit txg1_refill_deadline(const txg1_ingress *input) : input(input) {}
+    explicit tx_stream_refill_deadline(const tx_stream_ingress *input) : input(input) {}
 
     void arm(std::uint64_t now) { anchor_ns = now; }
 
@@ -290,7 +290,7 @@ public:
     }
 
 private:
-    const txg1_ingress *input;
+    const tx_stream_ingress *input;
     std::size_t anchor_word = 0;
     std::uint64_t anchor_ns = 0, deadline_ns = 0;
 };

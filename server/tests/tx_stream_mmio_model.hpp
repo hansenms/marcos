@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
-// Event-level Marga MMIO model for the TXG1 wire regression. The model
+// Event-level Marga MMIO model for the TX streaming wire regression. The model
 // checks BRAM word order and synthesizes I/Q data. It does not model hardware
 // safety, amplifier response, or real-time scheduling.
 class marga_model {

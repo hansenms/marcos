@@ -35,12 +35,12 @@ hardware *hw;
 iface *ifa;
 
 int main(int argc, char *argv[]) {
-	bool txg1 = false;
+	bool tx_stream = false;
 	unsigned max_request_mib = iface::default_max_request_mib;
 	for (int i = 1; i < argc; ++i) {
 		const std::string_view arg(argv[i]);
-		if (arg == "--experimental-txg1-gpa-fhdo") {
-			txg1 = true;
+		if (arg == "--experimental-tx-streaming-gpa-fhdo") {
+			tx_stream = true;
 		} else if (arg == "--max-request-mib" && i + 1 < argc) {
 			const char *value = argv[++i];
 			char *end = nullptr;
@@ -53,7 +53,7 @@ int main(int argc, char *argv[]) {
 			max_request_mib = static_cast<unsigned>(mib);
 		} else {
 			std::ostream &out = arg == "--help" ? std::cout : std::cerr;
-			out << "Usage: marcos_server [--experimental-txg1-gpa-fhdo] [--max-request-mib 32..160]\n"
+			out << "Usage: marcos_server [--experimental-tx-streaming-gpa-fhdo] [--max-request-mib 32..160]\n"
 			    << "  --max-request-mib sets the complete legacy request limit in MiB, including MessagePack framing"
 			    << " (default " << iface::default_max_request_mib << " MiB).\n";
 			return arg == "--help" ? 0 : 2;
@@ -68,7 +68,7 @@ int main(int argc, char *argv[]) {
 
 	std::cout << "MaRCoS server, version " << SERVER_VERSION_STR << std::endl;
 
-	hw = new hardware(txg1);
+	hw = new hardware(tx_stream);
 	ifa = new iface(11111, max_request_mib);
 	ifa->run_stream();
 

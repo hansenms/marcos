@@ -7,7 +7,7 @@
 #include <cassert>
 #include <poll.h>
 #include <sys/time.h>
-#include "txg1_ingress.hpp"
+#include "tx_stream_ingress.hpp"
 
 extern hardware *hw;
 
@@ -125,7 +125,7 @@ mpack_node_t server_action::get_command_and_start_reply(const char *cstr, int &s
 	return node;
 }
 
-int server_action::process_request(txg1_ingress *txg1) {
+int server_action::process_request(tx_stream_ingress *tx_stream) {
 	if (_request_type != marcos_request) {
 		mpack_start_map(_wr, 0); // dummy map, has no content since no results will be returned
 		mpack_finish_map(_wr);
@@ -144,7 +144,7 @@ int server_action::process_request(txg1_ingress *txg1) {
 	// default: run the request on the hardware, feeding in this server_action object
 	try {
 		// int problems = hw->run_request(*this);
-		hw->run_request(*this, txg1);
+		hw->run_request(*this, tx_stream);
 	} catch (std::runtime_error &e) {
 		add_error(e.what());
 	}
@@ -272,18 +272,18 @@ void iface::init(unsigned port) {
 	fprintf(stderr, "Listening on %s:%u\n", inet_ntoa(_address.sin_addr), port);
 }
 
-// Preserve the established MaRCoS Rx and terminal reply formats for TXG1.
-static void serve_txg1(int fd) {
-	txg1_ingress input(fd);
+// Preserve the established MaRCoS Rx and terminal reply formats for TX streaming.
+static void serve_tx_stream(int fd) {
+	tx_stream_ingress input(fd);
 	try {
 		const timeval limit{5, 0};
 		if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0)
-			throw std::runtime_error("Cannot bound the TXG1 reply timeout");
+			throw std::runtime_error("Cannot bound the TX streaming reply timeout");
 		input.admit();
-		if (!hw->fpga_idle()) throw std::runtime_error("TXG1 requires an idle FPGA before Ready");
+		if (!hw->fpga_idle()) throw std::runtime_error("TX streaming requires an idle FPGA before Ready");
 		input.ready();
 	} catch (const std::exception &error) {
-		txg1_ingress::send_error(fd, error.what());
+		tx_stream_ingress::send_error(fd, error.what());
 		return;
 	}
 
@@ -299,8 +299,8 @@ static void serve_txg1(int fd) {
 	mpack_write_u32(&request_writer, SERVER_VERSION_UINT);
 	mpack_start_map(&request_writer, 2);
 	mpack_write_cstr(&request_writer, "set_gpa_zero_words");
-	mpack_start_array(&request_writer, txg1_ingress::park_words.size());
-	for (const auto word : txg1_ingress::park_words) mpack_write_u32(&request_writer, word);
+	mpack_start_array(&request_writer, tx_stream_ingress::park_words.size());
+	for (const auto word : tx_stream_ingress::park_words) mpack_write_u32(&request_writer, word);
 	mpack_finish_array(&request_writer);
 	mpack_write_cstr(&request_writer, "run_seq");
 	mpack_write_bin(&request_writer, "", 0);
@@ -308,7 +308,7 @@ static void serve_txg1(int fd) {
 	mpack_finish_array(&request_writer);
 	const auto size = mpack_writer_buffer_used(&request_writer);
 	if (mpack_writer_destroy(&request_writer) != mpack_ok)
-		throw std::runtime_error("Cannot encode TXG1 run action");
+		throw std::runtime_error("Cannot encode TX streaming run action");
 
 	mpack_tree_t tree;
 	mpack_tree_init_data(&tree, request.data(), size);
@@ -334,7 +334,7 @@ static void serve_txg1(int fd) {
 	action.send_reply();
 	close_writer.writer = nullptr;
 	if (mpack_writer_destroy(&writer) != mpack_ok)
-		throw std::runtime_error("TXG1 terminal reply failed");
+		throw std::runtime_error("TX streaming terminal reply failed");
 }
 
 void iface::run_stream() {
@@ -351,8 +351,8 @@ void iface::run_stream() {
 			exit(EXIT_FAILURE);
 		}
 
-		if (hw->txg1_enabled()) {
-			// MessagePack requests start with an array, never the TXG1 discriminator.
+		if (hw->tx_stream_enabled()) {
+			// MessagePack requests start with an array, never the TXS1 discriminator.
 			const int fd = _stream_fd.fd;
 			pollfd input{fd, POLLIN, 0};
 			char first = 0;
@@ -362,11 +362,11 @@ void iface::run_stream() {
 			}
 			if (first == 'T') {
 				try {
-					serve_txg1(fd);
+					serve_tx_stream(fd);
 				} catch (const std::exception &error) {
-					fprintf(stderr, "TXG1 connection closed: %s\n", error.what());
+					fprintf(stderr, "TX streaming connection closed: %s\n", error.what());
 				}
-				txg1_ingress::finish_exchange(fd);
+				tx_stream_ingress::finish_exchange(fd);
 				close(fd);
 				continue;
 			}

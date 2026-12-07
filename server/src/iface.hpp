@@ -30,7 +30,7 @@ extern "C" {
 #include <stdexcept>
 
 class hardware;
-class txg1_ingress;
+class tx_stream_ingress;
 
 /// @brief handle properties of the stream, like the file descriptor and whether
 /// (TODO: add more if necessary)
@@ -103,7 +103,7 @@ public:
 	/// @brief Getter for the writer object
 	mpack_writer_t *get_writer() { return _wr; }
 	/// @brief Run the request on the hardware, returning a basic error status
-	int process_request(txg1_ingress *txg1 = nullptr);
+	int process_request(tx_stream_ingress *tx_stream = nullptr);
 	/// @brief Finish filling the buffer to reply: include the status messages and anything else left over. Return: TODO
 	ssize_t finish_reply();
 	/// @brief Flush reply buffer to the stream

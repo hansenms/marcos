@@ -10,9 +10,10 @@ specifically the [Using MaRCoS](https://github.com/vnegnev/marcos_extras/wiki/us
 and [MaRCoS internals](https://github.com/vnegnev/marcos_extras/wiki/marcos_internals)
 pages, for background.
 
-## Experimental Tx streaming (TXG1)
+## Experimental TX streaming
 
-The TXG1 client starts execution after the server verifies a startup prefix.
+The TX streaming client uses the `TXS1` protocol and starts execution after the
+server verifies a startup prefix.
 It can send later instructions while it receives raw I/Q data. From the
 repository root, install the client from this branch in your Python environment.
 
@@ -20,9 +21,9 @@ repository root, install the client from this branch in your Python environment.
 python -m pip install -e ./client
 ```
 
-- Use `marcos_client.tx_stream.query_txg1()` to check server capability and
+- Use `marcos_client.tx_stream.query_tx_stream()` to check server capability and
   idle state on a status connection.
-- Use `marcos_client.tx_stream.run_txg1()` on a dedicated run connection.
+- Use `marcos_client.tx_stream.run_tx_stream()` on a dedicated run connection.
   Supply the entire program, or supply a startup prefix and an iterable of
   later pieces. Pass the expected I/Q counts so the client can check receive
   completeness. Use `on_rx` to consume raw samples and `cancel` to request Stop.
@@ -44,7 +45,7 @@ plan = plan_incremental(
 ```
 
 The `Experiment` example below uses the established whole-upload path. The
-[TXG1 guide](../docs/txg1.md) describes the separate streaming API, compatible
+[TX streaming guide](../docs/tx_streaming.md) describes the separate streaming API, compatible
 server configuration, and offline checks.
 
 ## Installation

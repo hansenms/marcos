@@ -1,8 +1,8 @@
-"""Build and exercise an offline TXG1 loopback conformance fixture.
+"""Build and exercise an offline TX streaming loopback conformance fixture.
 
 From the MaRCoS checkout, with Zig and Python 3.10+ and msgpack installed:
 
-    python3 server/tests/check_txg1.py --output txg1-check.json
+    python3 server/tests/check_tx_stream.py --output tx-stream-check.json
 
 The test uses synthetic instructions and samples. It does not open hardware.
 """
@@ -104,7 +104,7 @@ def check_request_limit(port, log_path, limit_mib):
 
 def deny_remote(event, data):
     if event == 'socket.connect' and data[1][0] != LOOPBACK:
-        raise RuntimeError('The TXG1 regression permits only localhost connections')
+        raise RuntimeError('The TX streaming regression permits only localhost connections')
 
 
 def legacy(port, program, expected):
@@ -183,7 +183,7 @@ class Session:
         self.cursor = 0
         self.decoder = msgpack.Unpacker(raw=False, max_buffer_size=8 * 1024**2)
         advertised = len(program.words) if max_words is None else max_words
-        sock.sendall(BEGIN.pack(b'TXG1', self.token, advertised, program.admission, *park_words))
+        sock.sendall(BEGIN.pack(b'TXS1', self.token, advertised, program.admission, *park_words))
 
     def frame(self, kind, offset=0, count=0, data=b''):
         self.sock.sendall(FRAME.pack(kind, offset, count) + data)
@@ -367,7 +367,7 @@ def check(port, log_path):
     short, wrapped = programs()
     capabilities = control(port, {'resident_tx_modes': 0})['resident_tx_modes']
     assert capabilities['general'] == {
-        'protocol': 'TXG1', 'max_words': 16_777_216, 'max_frame_words': 16_384,
+        'protocol': 'TXS1', 'max_words': 16_777_216, 'max_frame_words': 16_384,
         'min_start_ticks': 6_250_000, 'park_words': list(PARK_WORDS),
     }
     legacy_park = [0x00100000, 0x02100000, 0x04100000, 0x07100000]
@@ -472,7 +472,7 @@ def build_fixture(checkout, directory, zig):
     # loopback port. The MMIO fixture detects stale words and synthesizes Rx.
     source = directory / 'src'
     shutil.copytree(checkout / 'server/src', source)
-    shutil.copyfile(Path(__file__).with_name('txg1_mmio_model.hpp'), source / 'marga_model.hpp')
+    shutil.copyfile(Path(__file__).with_name('tx_stream_mmio_model.hpp'), source / 'marga_model.hpp')
     version = (checkout / 'server/VERSION').read_text().strip().split('.')
     header = (source / 'version.hpp.in').read_text()
     for key, part in zip(('MAJOR', 'MINOR', 'PATCH'), version, strict=True):
@@ -519,9 +519,9 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "OFFLINE_PORT %u\\n", ntohs(bound.sin_port));''')
     hardware = source / 'hardware.cpp'
     substitute(hardware, '"/tmp/marcos_server_mem"', '"server_mem"')
-    substitute(hardware, '\t\t// initially fill the marga memory', '''        if (txg1) {
+    substitute(hardware, '\t\t// initially fill the marga memory', '''        if (tx_stream) {
             ::mm->begin_general();
-            ::mm->append_general(rundata, txg1->available() / 4, txg1->finalized());
+            ::mm->append_general(rundata, tx_stream->available() / 4, tx_stream->finalized());
         } else {
             ::mm->begin(rundata, total_bytes_to_copy / 4, false);
         }
@@ -530,16 +530,16 @@ int main(int argc, char *argv[]) {
     substitute(hardware, '''return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
 \t\t\t\tstd::chrono::steady_clock::now().time_since_epoch()).count());''',
                'return (::mm->ticks * 3125) / 384;')
-    substitute(hardware, '\t\t\t\ttxg1->poll_frame();', '''                if (!txg1->finalized() && txg1->available() == mem_offset && execution_loops % 16 == 0) {
-                    pollfd input{txg1->fixture_fd(), POLLIN, 0};
+    substitute(hardware, '\t\t\t\ttx_stream->poll_frame();', '''                if (!tx_stream->finalized() && tx_stream->available() == mem_offset && execution_loops % 16 == 0) {
+                    pollfd input{tx_stream->fixture_fd(), POLLIN, 0};
                     (void)poll(&input, 1, 1);
                 }
-\t\t\t\ttxg1->poll_frame();''')
-    substitute(source / 'txg1_ingress.hpp', '    const char *data() const',
+\t\t\t\ttx_stream->poll_frame();''')
+    substitute(source / 'tx_stream_ingress.hpp', '    const char *data() const',
                '    int fixture_fd() const { return fd; }\n\n    const char *data() const')
-    substitute(hardware, '\t\t\t\ttotal_bytes_to_copy = txg1->total();', '''
-                ::mm->append_general(rundata, txg1->available() / 4, txg1->finalized());
-\t\t\t\ttotal_bytes_to_copy = txg1->total();''')
+    substitute(hardware, '\t\t\t\ttotal_bytes_to_copy = tx_stream->total();', '''
+                ::mm->append_general(rundata, tx_stream->available() / 4, tx_stream->finalized());
+\t\t\t\ttotal_bytes_to_copy = tx_stream->total();''')
     substitute(hardware, '\t\t\told_pc = pc;', '''            if (!finished && bytes_to_copy <= 0) ::mm->step();
 \t\t\told_pc = pc;''')
     subprocess.run([zig, 'cc', '-O3', '-c', 'mpack/mpack.c', '-o', 'mpack.o'], cwd=source, check=True, timeout=180)
@@ -567,22 +567,30 @@ def main():
         parser.error('Expected three 8-bit components in server/VERSION.')
     VERSION = (parts[0] << 16) | (parts[1] << 8) | parts[2]
     sys.addaudithook(deny_remote)
-    with TemporaryDirectory(prefix='marcos-txg1-') as scratch:
+    with TemporaryDirectory(prefix='marcos-tx-stream-') as scratch:
         root = Path(scratch)
         build_fixture(checkout, root, zig)
-        with native_server(root, '--fixture-default-iface') as (port, log_path):
+        with native_server(root, '--experimental-tx-streaming-gpa-fhdo') as (port, log_path):
             result = check(port, log_path)
-            constructor_bytes = 32 * 1024**2 + 1
-            sized_legacy_request(port, constructor_bytes, accepted=True)
             if args.client_smoke:
                 paths = [str(checkout / 'client/src')]
                 if 'PYTHONPATH' in os.environ:
                     paths.append(os.environ['PYTHONPATH'])
-                env = os.environ | {'MARCOS_TXG1_NATIVE_PORT': str(port),
+                env = os.environ | {'MARCOS_TX_STREAM_NATIVE_PORT': str(port),
                                     'PYTHONPATH': os.pathsep.join(paths)}
                 client_tests = checkout / 'client/tests/test_tx_stream.py'
                 subprocess.run([sys.executable, '-B', str(client_tests), '-v'], env=env, check=True, timeout=60)
+        constructor_bytes = 32 * 1024**2 + 1
+        with native_server(root, '--fixture-default-iface') as (port, _):
+            sized_legacy_request(port, constructor_bytes, accepted=True)
         with native_server(root) as (port, log_path):
+            # The legacy reply to an unsupported command may not carry a
+            # regular status map. Inspect the results for the opt-in command.
+            with socket.create_connection((LOOPBACK, port), timeout=15) as sock:
+                request(sock, 0, {'resident_tx_modes': 0})
+                reply = receive(sock, msgpack.Unpacker(raw=False))
+                assert reply[:4] == [128, 1, 0, VERSION], reply
+                assert isinstance(reply[4], dict) and 'resident_tx_modes' not in reply[4], reply
             default_limit = check_request_limit(port, log_path, 160)
         with native_server(root, '--max-request-mib', '32') as (port, log_path):
             explicit_limit = check_request_limit(port, log_path, 32)
@@ -593,7 +601,7 @@ def main():
     assert len(result["runs"]) == 17
     if args.output:
         args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-    print(f"PASS TXG1 conformance and legacy calibration preservation ({len(result['runs'])} cases)")
+    print(f"PASS TX streaming conformance and legacy calibration preservation ({len(result['runs'])} cases)")
     print("PASS legacy request limits (160 MiB default, 32 MiB override, including framing)")
 
 
