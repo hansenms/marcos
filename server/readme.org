@@ -16,7 +16,7 @@ reviewed deterministic programs on the supported GPA-FHDO configuration.
 | Option | Effect |
 |--------+--------|
 | =--experimental-txg1-gpa-fhdo= | Advertises and enables TXG1 on the compatible board. |
-| =--max-request-mib N= | Sets the whole-upload request limit, including MessagePack framing. The default is 32 MiB. Supported values range from 32 to 160 MiB. |
+| =--max-request-mib N= | Sets the whole-upload request limit, including MessagePack framing. The default is 160 MiB. Supported values range from 32 to 160 MiB. |
 
 Use the [[file:../docs/txg1.md][TXG1 guide]] for capabilities, Ready and Start,
 the instruction and Rx formats, and the offline checks. The loopback test uses

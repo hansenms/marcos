@@ -4185,10 +4185,10 @@ static bool mpack_tree_reserve_fill(mpack_tree_t* tree) {
             "there are already enough bytes! call mpack_tree_ensure() instead.");
     mpack_log("filling to reserve %i bytes\n", (int)bytes);
 
-    // if the necessary bytes would put us over the maximum tree
-    // size, fail right away.
-    // TODO: check for overflow?
-    if (tree->data_length + bytes > tree->max_size) {
+    // Count only bytes that still need to be read. The available bytes
+    // are already included in data_length.
+    const size_t missing = bytes - tree->parser.possible_nodes_left;
+    if (tree->data_length > tree->max_size || missing > tree->max_size - tree->data_length) {
         mpack_tree_flag_error(tree, mpack_error_too_big);
         return false;
     }
@@ -4203,13 +4203,12 @@ static bool mpack_tree_reserve_fill(mpack_tree_t* tree) {
     }
 
     // expand the buffer if needed
-    if (tree->data_length + bytes > tree->buffer_capacity) {
-
-        // TODO: check for overflow?
+    const size_t required_capacity = tree->data_length + missing;
+    if (required_capacity > tree->buffer_capacity) {
         size_t new_capacity = (tree->buffer_capacity == 0) ? MPACK_BUFFER_SIZE : tree->buffer_capacity;
-        while (new_capacity < tree->data_length + bytes)
+        while (new_capacity < required_capacity && new_capacity <= tree->max_size / 2)
             new_capacity *= 2;
-        if (new_capacity > tree->max_size)
+        if (new_capacity < required_capacity || new_capacity > tree->max_size)
             new_capacity = tree->max_size;
 
         mpack_log("expanding buffer from %i to %i\n", (int)tree->buffer_capacity, (int)new_capacity);

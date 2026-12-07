@@ -36,7 +36,7 @@ iface *ifa;
 
 int main(int argc, char *argv[]) {
 	bool txg1 = false;
-	unsigned max_request_mib = 32;
+	unsigned max_request_mib = iface::default_max_request_mib;
 	for (int i = 1; i < argc; ++i) {
 		const std::string_view arg(argv[i]);
 		if (arg == "--experimental-txg1-gpa-fhdo") {
@@ -53,7 +53,9 @@ int main(int argc, char *argv[]) {
 			max_request_mib = static_cast<unsigned>(mib);
 		} else {
 			std::ostream &out = arg == "--help" ? std::cout : std::cerr;
-			out << "Usage: marcos_server [--experimental-txg1-gpa-fhdo] [--max-request-mib 32..160]\n";
+			out << "Usage: marcos_server [--experimental-txg1-gpa-fhdo] [--max-request-mib 32..160]\n"
+			    << "  --max-request-mib sets the complete legacy request limit in MiB, including MessagePack framing"
+			    << " (default " << iface::default_max_request_mib << " MiB).\n";
 			return arg == "--help" ? 0 : 2;
 		}
 	}

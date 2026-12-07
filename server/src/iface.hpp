@@ -144,7 +144,8 @@ private:
 ///@brief Interface manager class, encapsulating the interface logic
 class iface {
 public:
-	iface(unsigned port = 11111, unsigned max_request_mib = 32);
+	static constexpr unsigned default_max_request_mib = 160;
+	iface(unsigned port = 11111, unsigned max_request_mib = default_max_request_mib);
 
 	/// @brief Set up socket
 	void init(unsigned port = 11111);

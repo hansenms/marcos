@@ -66,6 +66,42 @@ def control(port, commands, packet=0):
         return reply[4]
 
 
+def sized_legacy_request(port, size, *, accepted):
+    # Use a status command with a synthetic binary argument. This exercises the
+    # complete MessagePack request without running an instruction program.
+    prefix = msgpack.packb([0, 0, 0, VERSION, {'are_you_real': None}], use_bin_type=True)[:-1]
+    payload_size = size - len(prefix) - 5  # BIN32 type byte and length
+    block = bytes(1024**2)
+    with socket.create_connection((LOOPBACK, port), timeout=15) as sock:
+        try:
+            sock.sendall(prefix + struct.pack('>BI', 0xC6, payload_size) + block)
+            remaining = payload_size - len(block)
+            while remaining:
+                count = min(remaining, len(block))
+                sock.sendall(block[:count])
+                remaining -= count
+            if accepted:
+                reply = receive(sock, msgpack.Unpacker(raw=False))
+                assert reply[:4] == [128, 1, 0, VERSION] and not reply[5].get('errors'), reply
+                assert reply[4]['are_you_real'] == 'simulation', reply
+            else:
+                assert not sock.recv(1), f'{size}-byte request received a reply'
+        except (BrokenPipeError, ConnectionResetError):
+            if accepted:
+                raise
+
+
+def check_request_limit(port, log_path, limit_mib):
+    limit = limit_mib * 1024**2
+    marker = 'Parsing the MPack tree failed: mpack_error_too_big'
+    rejected_before = log_path.read_text().count(marker)
+    sized_legacy_request(port, limit, accepted=True)
+    sized_legacy_request(port, limit + 1, accepted=False)
+    assert log_path.read_text().count(marker) == rejected_before + 1
+    assert control(port, {'are_you_real': 0})['are_you_real'] == 'simulation'
+    return {'accepted_request_bytes': limit, 'rejected_request_bytes': limit + 1}
+
+
 def deny_remote(event, data):
     if event == 'socket.connect' and data[1][0] != LOOPBACK:
         raise RuntimeError('The TXG1 regression permits only localhost connections')
@@ -395,14 +431,14 @@ def check(port, log_path):
 
 
 @contextmanager
-def native_server(build):
+def native_server(build, *flags):
     binary = build / 'marcos_general_sim'
     with TemporaryDirectory(prefix='general-marcos-') as scratch:
         directory = Path(scratch)
         (directory / 'server_mem').write_bytes(bytes(129 * 4096))
         log_path = directory / 'server.log'
         with log_path.open('w') as log:
-            process = subprocess.Popen([str(binary)], cwd=directory, stdout=log, stderr=log)
+            process = subprocess.Popen([str(binary), *flags], cwd=directory, stdout=log, stderr=log)
             try:
                 deadline = monotonic() + 10
                 while not (binding := re.search(r'OFFLINE_PORT (\d+)', log_path.read_text())):
@@ -442,20 +478,30 @@ def build_fixture(checkout, directory, zig):
     for key, part in zip(('MAJOR', 'MINOR', 'PATCH'), version, strict=True):
         header = header.replace(f'@PROJECT_VERSION_{key}@', part)
     (source / 'version.hpp').write_text(header)
+    executable = source / 'marcos_server.cpp'
+    # Reuse the production CLI with the fixture model and its ephemeral port.
+    substitute(executable, 'int main(', 'int server_main(')
+    substitute(executable, '\tdelete ifa;\n}', '\tdelete ifa;\n\treturn 0;\n}')
+    substitute(executable, 'new iface(11111,', 'new iface(0,')
     (source / 'loopback_main.cpp').write_text('''
 #include "marga_model.hpp"
 #include "hardware.hpp"
 #include "iface.hpp"
 #include "version.hpp"
+#include <string_view>
 
-unsigned SERVER_VERSION_UINT = (VERSION_MAJOR << 16) | (VERSION_MINOR << 8) | VERSION_DEBUG;
-std::string SERVER_VERSION_STR = "loopback fixture";
-hardware *hw;
+extern hardware *hw;
 marga_model *mm;
+int server_main(int argc, char *argv[]);
 
-int main() {
+int main(int argc, char *argv[]) {
     marga_model model;
     mm = &model;
+    if (argc != 2 || std::string_view(argv[1]) != "--fixture-default-iface")
+        return server_main(argc, argv);
+
+    SERVER_VERSION_UINT = (VERSION_MAJOR << 16) | (VERSION_MINOR << 8) | VERSION_DEBUG;
+    SERVER_VERSION_STR = "loopback fixture";
     hardware board(true);
     hw = &board;
     iface network(0);
@@ -498,7 +544,7 @@ int main() {
 \t\t\told_pc = pc;''')
     subprocess.run([zig, 'cc', '-O3', '-c', 'mpack/mpack.c', '-o', 'mpack.o'], cwd=source, check=True, timeout=180)
     subprocess.run([zig, 'c++', '-std=c++17', '-O3', '-pthread', '-DVERILATOR_BUILD',
-                    'hardware.cpp', 'iface.cpp', 'loopback_main.cpp', 'mpack.o',
+                    'hardware.cpp', 'iface.cpp', 'marcos_server.cpp', 'loopback_main.cpp', 'mpack.o',
                     '-o', str(directory / 'marcos_general_sim')], cwd=source, check=True, timeout=180)
 
 
@@ -524,8 +570,10 @@ def main():
     with TemporaryDirectory(prefix='marcos-txg1-') as scratch:
         root = Path(scratch)
         build_fixture(checkout, root, zig)
-        with native_server(root) as (port, log_path):
+        with native_server(root, '--fixture-default-iface') as (port, log_path):
             result = check(port, log_path)
+            constructor_bytes = 32 * 1024**2 + 1
+            sized_legacy_request(port, constructor_bytes, accepted=True)
             if args.client_smoke:
                 paths = [str(checkout / 'client/src')]
                 if 'PYTHONPATH' in os.environ:
@@ -534,12 +582,19 @@ def main():
                                     'PYTHONPATH': os.pathsep.join(paths)}
                 client_tests = checkout / 'client/tests/test_tx_stream.py'
                 subprocess.run([sys.executable, '-B', str(client_tests), '-v'], env=env, check=True, timeout=60)
+        with native_server(root) as (port, log_path):
+            default_limit = check_request_limit(port, log_path, 160)
+        with native_server(root, '--max-request-mib', '32') as (port, log_path):
+            explicit_limit = check_request_limit(port, log_path, 32)
+    result['legacy_request_limits'] = {'default_constructor_accepted_bytes': constructor_bytes,
+                                       'no_flag': default_limit, 'explicit_32_mib': explicit_limit}
     result['server_version'] = version
     result['scope'] = 'localhost protocol and synthetic MMIO'
     assert len(result["runs"]) == 17
     if args.output:
         args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(f"PASS TXG1 conformance and legacy calibration preservation ({len(result['runs'])} cases)")
+    print("PASS legacy request limits (160 MiB default, 32 MiB override, including framing)")
 
 
 if __name__ == '__main__':

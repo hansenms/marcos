@@ -4,7 +4,7 @@ TXG1 overlaps production and upload of a fixed Marga instruction sequence with i
 
 ## Server and Python client
 
-The server advertises TXG1 when started with `--experimental-txg1-gpa-fhdo`. The separate `--max-request-mib` option accepts an integer from 32 to 160 and changes the limit for complete legacy requests. The default is 32 MiB. A legacy `run_seq` request also contains MessagePack framing, so its program needs to fit under the configured limit.
+The server advertises TXG1 when started with `--experimental-txg1-gpa-fhdo`. The separate `--max-request-mib` option accepts an integer from 32 to 160 and changes the limit for complete legacy requests. The default is 160 MiB, including MessagePack framing. Use `--max-request-mib 32` to apply the former limit.
 
 The Python package exposes `marcos_client.tx_stream.query_txg1` and `run_txg1`. Query capabilities on a fresh status connection, close it, then use a dedicated run socket. Pass one complete program with its FINISH word, or an exact startup prefix with no FINISH and a lazy `tail` iterable. For a lazy run, pass an upper bound on the total instruction count including FINISH. Provide the expected I/Q pair counts and an `on_rx` callback to consume raw Rx. An optional `threading.Event` requests Cancel. `on_ready` runs before the client sends Start.
 
