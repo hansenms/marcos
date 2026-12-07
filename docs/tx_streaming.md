@@ -1,4 +1,4 @@
-# TX streaming protocol (TXS1)
+# TX streaming protocol
 
 TX streaming overlaps production and upload of a fixed Marga instruction sequence with its execution. A run uses one TCP connection for both instruction upload and received samples. Whole upload is still available through the existing `run_seq` request. Applications choose the path before starting an acquisition. Adaptive feedback during a sequence is outside this protocol.
 
@@ -50,4 +50,60 @@ legacy gradient calibration intact.
 ```sh
 python3 -B server/tests/check_tx_stream.py --client-smoke
 PYTHONPATH=client/src python3 -B client/tests/test_incremental.py
+```
+
+## Circular ARM ingress (TXS2)
+
+TXS2 is explicitly selected independently of the original TXS1 session. Look
+for `resident_tx_modes.general_ring.protocol == "TXS2"` on the status socket.
+Python callers select it with `query_tx_stream(status_socket, prefer_ring=True)`.
+An unsupported server rejects that capability query. The original `general`
+advertisement and TXS1 default still use the original session.
+
+The TXS2 capability includes the total program limit `max_words`, the maximum
+ARM staging capacity `buffer_words`, and the FPGA initial fill limit
+`max_prefill_words`. All three are measured in instruction words. The total
+program can exceed the ARM staging capacity. Choose a startup prefix within
+the staging capacity and verify the time in the actual FPGA initial fill.
+The server retains the current deterministic instruction, park, readiness,
+and committed-time checks. The protocol supports up to 67,108,864 program
+words, with an ARM staging capacity of up to 1,048,576 words in a production
+build. Both the total bound and the startup count include FINISH when present.
+
+TXS2 uses the TXS1 wire fields with these changes:
+
+| Message | TXS2 fields |
+| --- | --- |
+| `TXS2` | Same fields as `TXS1`. The total word bound is independent of the ARM staging capacity. |
+| `RDYG` | 16-byte run ID, `u32` accepted startup words, `u64` admitted prefix ticks, `u64` actual FPGA prefill ticks, `u32` initial exclusive word credit |
+| Credit | MessagePack `["tx_credit", run_id_bytes, exclusive_word_limit]` after Start |
+
+DATA and FINL carry absolute word offsets for the entire program. DATA can
+send through an exclusive credit limit, and FINL consumes one word of credit.
+The initial credit is the smaller of the run bound and ARM staging capacity.
+Later credits increase cumulatively as slots are reclaimed. The server
+preserves the protected timing range used by the refill guard. Frame data
+becomes available to the FPGA only after the complete frame has passed
+validation. One session has one Ready, one Start, and one FINISH across all
+ARM and FPGA wraps.
+
+A stalled producer can still send PING and Cancel while waiting for credit.
+Read and drain the connection during upload, including while waiting for
+credit. Rx packets and the terminal reply keep their TXS1 meanings. Plan
+startup and transport headroom for the actual producer and link. A late
+refill is a failed acquisition.
+
+### Large offline reference
+
+Use the localhost fixture to exercise a privately stored binary reference
+larger than the ARM staging ring. The JSON manifest supplies the word count
+`words`, `instruction_sha256`, `program_bound_words`,
+`modeled_startup_words_actual`, cumulative `piece_word_ends`, `window_count`,
+and `raw_samples_per_window`. The runner checks the stream using uniform
+frames and then the original compiler piece boundaries. It checks every
+decoded word against a reference fingerprint, simulated ticks, and ordered
+synthetic I/Q. The reference stays outside the repository.
+
+```sh
+PYTHONPATH=client/src python3 -B server/tests/check_tx_ring_program.py /path/to/program.bin /path/to/manifest.json --output /path/to/tx-ring-result.json
 ```

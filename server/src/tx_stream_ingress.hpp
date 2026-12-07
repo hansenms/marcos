@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -11,16 +12,22 @@
 #include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
-#include <vector>
 
 #include "iface.hpp"
 
-// TXS1 uses network-order frame headers and little-endian Marga words.
+#ifndef MARCOS_TX_STREAM_RING_WORDS
+#define MARCOS_TX_STREAM_RING_WORDS (1024 * 1024)
+#endif
+
+// TXS1 and TXS2 use network-order frame headers and little-endian Marga words.
 // The experimental digital transport does not qualify gradient, RF, or
 // coil-current limits for a scanner.
 class tx_stream_ingress {
 public:
     static constexpr std::size_t max_words = 16 * 1024 * 1024;
+    static constexpr std::size_t max_ring_program_words = 64 * 1024 * 1024;
+    static constexpr std::size_t ring_buffer_words = MARCOS_TX_STREAM_RING_WORDS;
+    static_assert(ring_buffer_words >= 2 && ring_buffer_words <= max_ring_program_words);
     static constexpr std::size_t max_frame_words = 16384;
     static constexpr std::size_t max_prefill_words = 65531;
     static constexpr std::uint64_t min_start_ticks = 6250000;
@@ -34,19 +41,25 @@ public:
     void admit() {
         std::array<char, 44> begin{};
         read_exact(begin.data(), begin.size());
-        if (std::memcmp(begin.data(), "TXS1", 4))
+        ring = !std::memcmp(begin.data(), "TXS2", 4);
+        if (!ring && std::memcmp(begin.data(), "TXS1", 4))
             throw std::runtime_error("Invalid TX streaming run header");
         std::memcpy(run_id.data(), begin.data() + 4, run_id.size());
         capacity = decode(begin.data() + 20);
         admission = decode(begin.data() + 24);
-        if (capacity < 2 || capacity > max_words || admission < 2 || admission > capacity)
+        const auto program_limit = ring ? max_ring_program_words : max_words;
+        const auto startup_limit = ring ? std::min(capacity, ring_buffer_words) : capacity;
+        if (capacity < 2 || capacity > program_limit || admission < 2 || admission > startup_limit)
             throw std::runtime_error("Invalid TX streaming capacity or startup word count");
         for (std::size_t axis = 0; axis < park_words.size(); ++axis)
             if (decode(begin.data() + 28 + 4 * axis) != park_words[axis])
                 throw std::runtime_error("TX streaming park words do not match the GPA-FHDO configuration");
-        words.reset(new char[capacity * 4]);
-        ticks.reserve(capacity + 1);
-        ticks.push_back(0);
+        const auto storage_words = ring ? ring_buffer_words : capacity;
+        words.reset(new char[storage_words * 4]);
+        // Both boundary ticks stay accessible even when every instruction slot is occupied.
+        ticks.reset(new std::uint64_t[storage_words + 1]);
+        ticks[0] = 0;
+        if (ring) advertise_credit(initial_credit());
         const auto began = clock::now();
         last_frame = began;
         while (staged < admission && !failure) {
@@ -54,18 +67,21 @@ public:
             poll_frame();
         }
         if (failure) throw std::runtime_error(failure);
-        if ((!is_final || staged > max_prefill_words) && ticks[prefill_words()] < min_start_ticks)
+        if ((!is_final || staged > max_prefill_words) && timeline(prefill_words()) < min_start_ticks)
             throw std::runtime_error("TX streaming startup prefix has insufficient verified execution time");
     }
 
     void ready() {
-        std::array<char, 32> reply{};
+        std::array<char, 44> reply{};
         std::memcpy(reply.data(), "RDYG", 4);
         std::memcpy(reply.data() + 4, run_id.data(), run_id.size());
         encode(reply.data() + 20, static_cast<std::uint32_t>(staged));
-        encode(reply.data() + 24, static_cast<std::uint32_t>(ticks.back() >> 32));
-        encode(reply.data() + 28, static_cast<std::uint32_t>(ticks.back()));
-        send_exact(fd, reply.data(), reply.size());
+        encode_ticks(reply.data() + 24, timeline(staged));
+        if (ring) {
+            encode_ticks(reply.data() + 32, timeline(prefill_words()));
+            encode(reply.data() + 40, initial_credit());
+        }
+        send_exact(fd, reply.data(), ring ? reply.size() : 32);
         std::array<char, 20> start{};
         read_exact(start.data(), 4);
         if (!std::memcmp(start.data(), "CANC", 4)) {
@@ -88,14 +104,31 @@ public:
     std::size_t prefill_words() const { return std::min(staged, max_prefill_words); }
     bool finalized() const { return is_final; }
     const char *error() const { return failure; }
+    bool uses_ring() const { return ring; }
+    const auto &token() const { return run_id; }
+    std::size_t peak_buffered_words() const { return peak_buffered; }
+    std::size_t sent_credit_updates() const { return credit_updates; }
+    void record_credit_update() { ++credit_updates; }
+
+    std::uint32_t initial_credit() const {
+        return static_cast<std::uint32_t>(std::min(capacity, ring_buffer_words));
+    }
+
+    std::uint32_t reclaim(std::size_t first_needed) {
+        reclaimed = std::max(reclaimed, first_needed);
+        return static_cast<std::uint32_t>(std::min(capacity, reclaimed + ring_buffer_words));
+    }
+
+    // Publish before sending so a frame arriving immediately on receipt can use the grant.
+    void advertise_credit(std::uint32_t limit) { advertised_credit.store(limit); }
     std::uint32_t word(std::size_t ordinal) const {
-        const auto *p = reinterpret_cast<const unsigned char *>(words.get()) + ordinal * 4;
+        const auto *p = reinterpret_cast<const unsigned char *>(words.get()) + word_slot(ordinal) * 4;
         return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 |
                std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24;
     }
-    std::uint64_t timeline(std::size_t ordinal) const { return ticks[ordinal]; }
+    std::uint64_t timeline(std::size_t ordinal) const { return ticks[tick_slot(ordinal)]; }
 
-// At most one bounded recv plus validation per parsed payload. A partial
+    // At most one bounded recv plus validation per parsed payload. A partial
     // frame advances neither the staged frontier nor the liveness lease.
     void poll_frame() {
         if (failure) return;
@@ -109,6 +142,8 @@ public:
             const auto next = decode(header.data() + 4);
             const auto count = decode(header.data() + 8);
             const auto limit = starting ? admission : capacity;
+            const auto ring_limit = ring ? std::min(static_cast<std::size_t>(advertised_credit.load()),
+                                                    reclaimed + ring_buffer_words) : 0;
             if (!std::memcmp(header.data(), "PING", 4) && !next && !count) {
                 complete_frame();
                 return;
@@ -120,10 +155,15 @@ public:
             if (!std::memcmp(header.data(), "FINL", 4) && !count && !is_final &&
                 next == staged && staged != 0 && staged < limit &&
                 (!starting || staged + 1 == admission)) {
-                char *const p = words.get() + staged * 4;
+                if (ring && staged >= ring_limit) {
+                    failure = "TX streaming FINISH exceeds advertised credit";
+                    return;
+                }
+                char *const p = words.get() + word_slot(staged) * 4;
                 std::memcpy(p, "\0\0\0\1", 4);
+                ticks[tick_slot(staged + 1)] = timeline(staged) + 1;
                 ++staged;
-                ticks.push_back(ticks.back() + 1);
+                record_occupancy();
                 is_final = true;
                 complete_frame();
                 return;
@@ -134,9 +174,21 @@ public:
                 failure = "TX streaming frame is invalid or outside the contiguous run capacity";
                 return;
             }
+            if (ring && (staged >= ring_limit || count > ring_limit - staged)) {
+                failure = "TX streaming DATA exceeds advertised credit";
+                return;
+            }
             frame_words = count;
         }
-        read_some(words.get() + staged * 4, frame_words * 4, payload_used);
+        if (ring) {
+            const auto ring_bytes = ring_buffer_words * 4;
+            const auto offset = (word_slot(staged) * 4 + payload_used) % ring_bytes;
+            std::size_t received = 0;
+            read_some(words.get() + offset, std::min(ring_bytes - offset, frame_words * 4 - payload_used), received);
+            payload_used += received;
+        } else {
+            read_some(words.get() + staged * 4, frame_words * 4, payload_used);
+        }
         if (payload_used != frame_words * 4 || failure) return;
         for (std::size_t index = staged; index < staged + frame_words; ++index) {
             const auto instruction = word(index);
@@ -145,9 +197,10 @@ public:
                 return;
             }
             const auto elapsed = instruction >> 24 == 2 ? (instruction & 0xFFFFFF) + 3 : 1;
-            ticks.push_back(ticks.back() + elapsed);
+            ticks[tick_slot(index + 1)] = timeline(index) + elapsed;
         }
         staged += frame_words;
+        record_occupancy();
         complete_frame();
     }
 
@@ -186,12 +239,26 @@ private:
     std::array<char, 16> run_id{};
     std::array<char, 12> header{};
     std::unique_ptr<char[]> words;
-    std::vector<std::uint64_t> ticks;
+    std::unique_ptr<std::uint64_t[]> ticks;
+    std::atomic<std::uint32_t> advertised_credit{0};
+    std::size_t reclaimed = 0, peak_buffered = 0, credit_updates = 0;
     std::size_t capacity = 0, admission = 0, staged = 0, frame_words = 0;
     std::size_t header_used = 0, payload_used = 0;
     const char *failure = nullptr;
-    bool is_final = false, starting = true;
+    bool is_final = false, starting = true, ring = false;
     clock::time_point last_frame{};
+
+    void record_occupancy() {
+        if (ring) peak_buffered = std::max(peak_buffered, staged - reclaimed);
+    }
+
+    std::size_t word_slot(std::size_t ordinal) const {
+        return ring ? ordinal % ring_buffer_words : ordinal;
+    }
+
+    std::size_t tick_slot(std::size_t ordinal) const {
+        return ring ? ordinal % (ring_buffer_words + 1) : ordinal;
+    }
 
     static bool valid(std::uint32_t word) {
         if (!(word >> 31)) return !word || word >> 24 == 2;
@@ -213,6 +280,11 @@ private:
     static void encode(char *p, std::uint32_t value) {
         value = htonl(value);
         std::memcpy(p, &value, sizeof value);
+    }
+
+    static void encode_ticks(char *p, std::uint64_t value) {
+        encode(p, static_cast<std::uint32_t>(value >> 32));
+        encode(p + 4, static_cast<std::uint32_t>(value));
     }
 
     void complete_frame() {
@@ -277,6 +349,10 @@ public:
             anchor_ns = sample;
             anchor_word = upper_pc;
         }
+    }
+
+    std::size_t first_needed(std::size_t committed) const {
+        return std::min(anchor_word, committed);
     }
 
     bool expired(std::uint64_t now, std::size_t committed) {

@@ -30,6 +30,7 @@ import msgpack
 
 LOOPBACK = '127.0.0.1'
 VERSION = 0
+ARM_TEST_RING_WORDS = 2 * 65536
 
 
 def receive(sock: socket.socket, decoder: msgpack.Unpacker) -> list:
@@ -128,6 +129,7 @@ FRAME_WORDS = 1024
 PARK_WORDS = (0x00088000, 0x00098000, 0x000A8000, 0x000B8000)
 BEGIN = struct.Struct('>4s16sII4I')
 READY = struct.Struct('>4s16sIQ')
+RING_READY = struct.Struct('>4s16sIQQI')
 FRAME = struct.Struct('>4sII')
 
 
@@ -174,30 +176,58 @@ def programs():
     return short, wrapped
 
 
+def arm_ring_program(buffer_words, *, initial_rx):
+    # Three complete trips across the smaller fixture ring. Timed control
+    # updates differ by position so wrapped/reused data cannot hide corruption.
+    words = [0] * (3 * buffer_words + 373)
+    words[:2] = [output(3, 512), output(15, 7)]
+    if initial_rx:
+        words[2:5] = rx_gate(6144)
+    for position in range(32, len(words) - 7, 8192):
+        section = position // 8192
+        words[position:position + 2] = [wait(3_000_000 + 1000 * section), output(15, 23 + section)]
+    words[-6:] = [output(15, 3), *rx_gate(2048), output(15, 0), FINISH]
+    # The silent case begins just shy of a boundary, and waits for the
+    # first credit before even attempting to cross it.
+    admission = buffer_words if initial_rx else buffer_words - 17
+    return Program(tuple(words), admission, 2 if initial_rx else 1, 8192 if initial_rx else 2048)
+
+
 class Session:
     """Minimal independent writer for sending both valid and intentionally invalid frames."""
 
-    def __init__(self, sock, program, *, park_words=PARK_WORDS, max_words=None):
+    def __init__(self, sock, program, *, park_words=PARK_WORDS, max_words=None, ring_words=None):
         self.sock, self.program = sock, program
         self.token = uuid4().bytes
         self.cursor = 0
         self.decoder = msgpack.Unpacker(raw=False, max_buffer_size=8 * 1024**2)
-        advertised = len(program.words) if max_words is None else max_words
-        sock.sendall(BEGIN.pack(b'TXS1', self.token, advertised, program.admission, *park_words))
+        self.capacity = len(program.words) if max_words is None else max_words
+        self.ring_words = ring_words
+        self.limit = self.capacity if ring_words is None else min(self.capacity, ring_words)
+        self.credits = []
+        self.credit_stalls = 0
+        self.frame_wraps = 0
+        self.final_sent = False
+        magic = b'TXS1' if ring_words is None else b'TXS2'
+        sock.sendall(BEGIN.pack(magic, self.token, self.capacity, program.admission, *park_words))
 
     def frame(self, kind, offset=0, count=0, data=b''):
         self.sock.sendall(FRAME.pack(kind, offset, count) + data)
 
     def data_through(self, end):
-        assert self.cursor <= end < len(self.program.words)
+        assert self.cursor <= end < len(self.program.words) and end <= self.limit
         while self.cursor < end:
             words = self.program.words[self.cursor:min(self.cursor + FRAME_WORDS, end)]
             self.frame(b'DATA', self.cursor, len(words), struct.pack(f'<{len(words)}I', *words))
-            self.cursor += len(words)
+            cursor = self.cursor + len(words)
+            if self.ring_words is not None and (cursor - 1) // self.ring_words > self.cursor // self.ring_words:
+                self.frame_wraps += 1
+            self.cursor = cursor
 
     def finish(self):
-        assert self.cursor == len(self.program.words) - 1
+        assert not self.final_sent and self.cursor == len(self.program.words) - 1 < self.limit
         self.frame(b'FINL', self.cursor)
+        self.final_sent = True
 
     def preload(self):
         self.data_through(min(self.program.admission, len(self.program.words) - 1))
@@ -208,16 +238,35 @@ class Session:
         magic = exact(self.sock, 4)
         if magic == b'ERRG':
             raise AssertionError(f'Admission rejected unexpectedly: {admission_error(self.sock)}')
-        reply = READY.unpack(magic + exact(self.sock, READY.size - len(magic)))
+        layout = READY if self.ring_words is None else RING_READY
+        reply = layout.unpack(magic + exact(self.sock, layout.size - len(magic)))
         assert reply[:3] == (b'RDYG', self.token, self.program.admission), reply
+        if self.ring_words is not None:
+            prefix_ticks, fpga_ticks, limit = reply[3:]
+            assert 0 < fpga_ticks <= prefix_ticks, reply
+            assert limit == self.limit and limit >= self.cursor, reply
+            if self.program.admission < len(self.program.words) or self.program.admission > 65_531:
+                assert fpga_ticks >= 6_250_000, reply
         return reply[3]
 
     def start(self, token=None):
         self.sock.sendall(b'STRT' + (self.token if token is None else token))
 
-    def replies(self):
+    def replies(self, *, on_credit=None):
         while True:
             reply = receive(self.sock, self.decoder)
+            if reply[0] == 'tx_credit':
+                assert self.ring_words is not None
+                assert len(reply) == 3 and reply[1] == self.token and type(reply[2]) is int, reply
+                limit = reply[2]
+                # Grant only reclaimed ARM space and monotonic progress to the
+                # same acquisition. The writer may already have more in flight.
+                assert self.limit < limit <= min(self.capacity, self.cursor + self.ring_words), reply
+                self.limit = limit
+                self.credits.append(limit)
+                if on_credit is not None:
+                    on_credit()
+                continue
             yield reply
             if reply[0] != 3:
                 return
@@ -311,6 +360,127 @@ def general(port, program, action='complete', *, max_words=None):
                      'rx_before_final_tx': first_rx_before_tail and action == 'complete'}
 
 
+def cyclic(port, program, buffer_words, *, initial_rx):
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        session = Session(sock, program, ring_words=buffer_words)
+        session.preload()
+        ticks = session.ready()
+        session.start()
+        first_rx_before_tail = False
+
+        def send_granted():
+            if session.final_sent:
+                return
+            if initial_rx and not first_rx_before_tail:
+                return
+            session.data_through(min(session.limit, len(program.words) - 1))
+            if session.limit == len(program.words):
+                session.finish()
+            else:
+                assert session.cursor == session.limit
+                session.credit_stalls += 1
+
+        def first_rx():
+            nonlocal first_rx_before_tail
+            if initial_rx:
+                assert session.cursor == program.admission == buffer_words
+                assert not session.final_sent
+                first_rx_before_tail = True
+                send_granted()
+            else:
+                # The only programmed acquisition comes after all ARM wraps.
+                assert session.cursor >= 3 * buffer_words
+
+        result = read_rx(session.replies(on_credit=send_granted), after_first_rx=first_rx)
+    assert not result['status'].get('errors'), result
+    assert result['raw_pairs'] == program.pairs
+    assert session.final_sent
+    assert session.credits[-1] == len(program.words) and session.credit_stalls >= 2
+    (statistics,) = [match for info in result['status']['infos'] if (match := re.fullmatch(
+        r'TXS2 ARM peak buffered words: ([0-9]+), credit updates sent: ([0-9]+)', info,
+    ))]
+    peak_buffered, credit_updates = map(int, statistics.groups())
+    assert program.admission <= peak_buffered <= buffer_words
+    assert credit_updates == len(session.credits)
+    if initial_rx:
+        assert first_rx_before_tail
+    else:
+        assert session.frame_wraps > 0
+    return result | {'admitted_words': program.admission, 'admitted_ticks': ticks,
+                     'rx_before_final_tx': first_rx_before_tail,
+                     'credit_updates': credit_updates, 'credit_stalls': session.credit_stalls,
+                     'arm_peak_buffered_words': peak_buffered,
+                     'frames_crossing_arm_boundary': session.frame_wraps}
+
+
+def reject_ring_admission(port, program, buffer_words):
+    too_many = Program(program.words, buffer_words + 1, program.windows, program.pairs)
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        Session(sock, too_many, ring_words=buffer_words)
+        assert exact(sock, 4) == b'ERRG'
+        return {'rejected': admission_error(sock)}
+
+
+def cyclic_over_credit(port, program, buffer_words):
+    # The long initial WAIT keeps the FPGA from consuming across the whole
+    # ring while the nonconforming sender puts an unchecked burst on the wire.
+    words = program.words
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        session = Session(sock, program, ring_words=buffer_words)
+        session.preload()
+        session.ready()
+        assert session.cursor == session.limit == buffer_words
+        burst = bytearray(b'STRT' + session.token)
+        for offset in range(session.cursor, len(words) - 1, FRAME_WORDS):
+            payload = words[offset:min(offset + FRAME_WORDS, len(words) - 1)]
+            burst.extend(FRAME.pack(b'DATA', offset, len(payload)))
+            burst.extend(struct.pack(f'<{len(payload)}I', *payload))
+        try:
+            sock.sendall(burst)
+        except (BrokenPipeError, ConnectionResetError):
+            # A server rejecting the already delivered prefix may close its
+            # input before the intentionally excess tail is fully sent.
+            pass
+        result = read_rx(session.replies())
+    assert result['raw_pairs'] == 0
+    assert any('DATA exceeds advertised credit' in message for message in result['status']['errors']), result
+    return result
+
+
+def cyclic_control_at_limit(port, program, buffer_words, *, invalid_finish=False):
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        session = Session(sock, program, ring_words=buffer_words)
+        session.preload()
+        session.ready()
+        assert session.cursor == session.limit == buffer_words
+        if invalid_finish:
+            # FINL consumes one instruction slot and cannot use the rounded
+            # capacity before a grant, even when it is the only word missing.
+            command = FRAME.pack(b'FINL', session.cursor, 0)
+            expected_error = 'FINISH exceeds advertised credit'
+        else:
+            # Heartbeats and Cancel need no instruction slots.
+            command = FRAME.pack(b'PING', 0, 0) + FRAME.pack(b'CANC', 0, 0)
+            expected_error = 'Cancel received'
+        sock.sendall(b'STRT' + session.token + command)
+        result = read_rx(session.replies())
+    assert result['raw_pairs'] == 0
+    assert any(expected_error in message for message in result['status']['errors']), result
+    return result
+
+
+def cyclic_recovery(port, program, buffer_words):
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        session = Session(sock, program, ring_words=buffer_words)
+        session.preload()
+        session.ready()
+        session.start()
+        result = read_rx(session.replies())
+    assert not result['status'].get('errors'), result
+    assert result['raw_pairs'] == program.pairs and not session.credits
+    return result
+
+
 def reject_before_start(port, program, action):
     with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
         park = (0, *PARK_WORDS[1:]) if action == 'invalid_park' else PARK_WORDS
@@ -363,6 +533,17 @@ def traces(log_path):
     return runs, parks
 
 
+def word_digests(log_path):
+    return re.findall(r'^SIM_WORD_DIGEST ([0-9a-f]{16})$', log_path.read_text(), re.M)
+
+
+def program_digest(words):
+    digest = 14695981039346656037
+    for word in words:
+        digest = ((digest ^ word) * 1099511628211) & ((1 << 64) - 1)
+    return f'{digest:016x}'
+
+
 def check(port, log_path):
     short, wrapped = programs()
     capabilities = control(port, {'resident_tx_modes': 0})['resident_tx_modes']
@@ -370,20 +551,26 @@ def check(port, log_path):
         'protocol': 'TXS1', 'max_words': 16_777_216, 'max_frame_words': 16_384,
         'min_start_ticks': 6_250_000, 'park_words': list(PARK_WORDS),
     }
+    assert capabilities['general_ring'] == {
+        **capabilities['general'], 'protocol': 'TXS2', 'max_words': 64 * 1024 * 1024,
+        'buffer_words': ARM_TEST_RING_WORDS, 'max_prefill_words': 65_531,
+    }
     legacy_park = [0x00100000, 0x02100000, 0x04100000, 0x07100000]
     assert control(port, {'set_gpa_zero_words': legacy_park})['set_gpa_zero_words'] == 0
     results = {}
 
-    def run(label, action, *, program=None, streamed=False, stopped=False):
+    def run(label, action, *, program=None, streamed=False, stopped=False, active_ring_fault=False):
         prior_runs, prior_parks = traces(log_path)
+        prior_digests = word_digests(log_path)
         result = action()
         check_idle(port)
         runs, parks = traces(log_path)
         actual = runs[len(prior_runs):]
+        digests = word_digests(log_path)[len(prior_digests):]
         park_writes = parks[len(prior_parks):]
         assert park_writes == (list(PARK_WORDS) if streamed else []), (label, park_writes)
         if program is None:
-            assert not actual, f'{label} unexpectedly started the FPGA model: {actual}'
+            assert not actual and not digests, f'{label} unexpectedly started the FPGA model: {actual}'
         else:
             (trace,) = actual
             mode, decoded, committed, windows, pairs, halt_ticks, stop = trace
@@ -391,9 +578,14 @@ def check(port, log_path):
             if not stopped:
                 assert (decoded, committed, windows, pairs) == (len(program.words), len(program.words),
                                                                   program.windows, program.pairs), (label, trace)
+            elif active_ring_fault:
+                assert 0 <= decoded <= committed <= program.admission < len(program.words), (label, trace)
             else:
                 assert 0 < decoded <= committed <= program.admission < len(program.words), (label, trace)
+            (digest,) = digests
+            assert digest == program_digest(program.words[:decoded]), (label, digest)
             result['model'] = trace
+            result['decoder_word_digest'] = digest
             if streamed:
                 result['modeled_park_writes'] = [f'{word:08x}' for word in park_writes]
         results[label] = result
@@ -419,6 +611,27 @@ def check(port, log_path):
     run('disconnect_while_running', lambda: disconnect_while_running(port, wrapped),
         program=wrapped, streamed=True, stopped=True)
     compare('recovery', short)
+    for initial_rx in (True, False):
+        program = arm_ring_program(ARM_TEST_RING_WORDS, initial_rx=initial_rx)
+        label = 'arm_ring_overlap' if initial_rx else 'arm_ring_silent'
+        whole = run(f'{label}_whole', lambda: legacy(port, program.machine_code, program.pairs), program=program)
+        streamed = run(f'{label}_streamed', lambda: cyclic(port, program, ARM_TEST_RING_WORDS, initial_rx=initial_rx),
+                       program=program, streamed=True)
+        assert streamed['model'][1:] == whole['model'][1:], (whole, streamed)
+    run('arm_ring_admission_overflow', lambda: reject_ring_admission(port, program, ARM_TEST_RING_WORDS))
+    fault_program = Program((wait(0xFFFFFF),) + program.words[1:], ARM_TEST_RING_WORDS,
+                            program.windows, program.pairs)
+    run('arm_ring_credit_overflow', lambda: cyclic_over_credit(port, fault_program, ARM_TEST_RING_WORDS),
+        program=fault_program, streamed=True, stopped=True, active_ring_fault=True)
+    run('arm_ring_cancel_while_at_limit', lambda: cyclic_control_at_limit(port, fault_program, ARM_TEST_RING_WORDS),
+        program=fault_program, streamed=True, stopped=True, active_ring_fault=True)
+    finish_at_limit = Program(fault_program.words[:ARM_TEST_RING_WORDS] + (FINISH,), ARM_TEST_RING_WORDS, 0, 0)
+    run('arm_ring_finish_without_credit',
+        lambda: cyclic_control_at_limit(port, finish_at_limit, ARM_TEST_RING_WORDS, invalid_finish=True),
+        program=finish_at_limit, streamed=True, stopped=True, active_ring_fault=True)
+    recovered = run('arm_ring_recovery', lambda: cyclic_recovery(port, short, ARM_TEST_RING_WORDS),
+                    program=short, streamed=True)
+    assert recovered['model'][1:] == results['short_whole']['model'][1:]
     _, before = traces(log_path)
     assert control(port, {'halt_and_reset': 0})['halt_and_reset'] is True
     _, after = traces(log_path)
@@ -467,7 +680,7 @@ def substitute(path, before, after):
     path.write_text(source.replace(before, after))
 
 
-def build_fixture(checkout, directory, zig):
+def build_fixture(checkout, directory, zig, *, ring_words=None):
     # Compile only a scratch copy and bind its test process to an ephemeral
     # loopback port. The MMIO fixture detects stale words and synthesizes Rx.
     source = directory / 'src'
@@ -497,6 +710,12 @@ int server_main(int argc, char *argv[]);
 int main(int argc, char *argv[]) {
     marga_model model;
     mm = &model;
+    if (argc > 1 && (std::string_view(argv[1]) == "--fixture-fast" ||
+                     std::string_view(argv[1]) == "--fixture-fast-program-only")) {
+        model.accelerate(std::string_view(argv[1]) == "--fixture-fast-program-only");
+        argv[1] = argv[0];
+        return server_main(argc - 1, argv + 1);
+    }
     if (argc != 2 || std::string_view(argv[1]) != "--fixture-default-iface")
         return server_main(argc, argv);
 
@@ -521,7 +740,8 @@ int main(int argc, char *argv[]) {
     substitute(hardware, '"/tmp/marcos_server_mem"', '"server_mem"')
     substitute(hardware, '\t\t// initially fill the marga memory', '''        if (tx_stream) {
             ::mm->begin_general();
-            ::mm->append_general(rundata, tx_stream->available() / 4, tx_stream->finalized());
+            ::mm->append_general([&](std::size_t ordinal) { return tx_stream->word(ordinal); },
+                                 tx_stream->available() / 4, tx_stream->finalized());
         } else {
             ::mm->begin(rundata, total_bytes_to_copy / 4, false);
         }
@@ -538,12 +758,14 @@ int main(int argc, char *argv[]) {
     substitute(source / 'tx_stream_ingress.hpp', '    const char *data() const',
                '    int fixture_fd() const { return fd; }\n\n    const char *data() const')
     substitute(hardware, '\t\t\t\ttotal_bytes_to_copy = tx_stream->total();', '''
-                ::mm->append_general(rundata, tx_stream->available() / 4, tx_stream->finalized());
+                ::mm->append_general([&](std::size_t ordinal) { return tx_stream->word(ordinal); },
+                                     tx_stream->available() / 4, tx_stream->finalized());
 \t\t\t\ttotal_bytes_to_copy = tx_stream->total();''')
     substitute(hardware, '\t\t\told_pc = pc;', '''            if (!finished && bytes_to_copy <= 0) ::mm->step();
 \t\t\told_pc = pc;''')
     subprocess.run([zig, 'cc', '-O3', '-c', 'mpack/mpack.c', '-o', 'mpack.o'], cwd=source, check=True, timeout=180)
-    subprocess.run([zig, 'c++', '-std=c++17', '-O3', '-pthread', '-DVERILATOR_BUILD',
+    defines = [] if ring_words is None else [f'-DMARCOS_TX_STREAM_RING_WORDS={ring_words}']
+    subprocess.run([zig, 'c++', '-std=c++17', '-O3', '-pthread', '-DVERILATOR_BUILD', *defines,
                     'hardware.cpp', 'iface.cpp', 'marcos_server.cpp', 'loopback_main.cpp', 'mpack.o',
                     '-o', str(directory / 'marcos_general_sim')], cwd=source, check=True, timeout=180)
 
@@ -569,7 +791,7 @@ def main():
     sys.addaudithook(deny_remote)
     with TemporaryDirectory(prefix='marcos-tx-stream-') as scratch:
         root = Path(scratch)
-        build_fixture(checkout, root, zig)
+        build_fixture(checkout, root, zig, ring_words=ARM_TEST_RING_WORDS)
         with native_server(root, '--experimental-tx-streaming-gpa-fhdo') as (port, log_path):
             result = check(port, log_path)
             if args.client_smoke:
@@ -598,7 +820,7 @@ def main():
                                        'no_flag': default_limit, 'explicit_32_mib': explicit_limit}
     result['server_version'] = version
     result['scope'] = 'localhost protocol and synthetic MMIO'
-    assert len(result["runs"]) == 17
+    assert len(result["runs"]) == 26
     if args.output:
         args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(f"PASS TX streaming conformance and legacy calibration preservation ({len(result['runs'])} cases)")

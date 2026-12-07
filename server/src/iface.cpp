@@ -352,7 +352,7 @@ void iface::run_stream() {
 		}
 
 		if (hw->tx_stream_enabled()) {
-			// MessagePack requests start with an array, never the TXS1 discriminator.
+			// MessagePack requests start with an array, unlike TXS1 and TXS2.
 			const int fd = _stream_fd.fd;
 			pollfd input{fd, POLLIN, 0};
 			char first = 0;

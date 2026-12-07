@@ -156,15 +156,16 @@ private:
 	/// The RX chain must already be stopped (e.g. via halt()).
 	void discard_rx();
 
-	/// @brief Background thread: serializes rx_chunks as msgpack
-	/// messages and writes them to the client socket.
+	/// @brief Writes ordered RX chunks and TXS2 credit updates to the client socket.
 	static void rx_stream_thread(int fd,
 	                             std::queue<rx_chunk *> &send_queue,
 	                             std::queue<rx_chunk *> &free_pool,
 	                             std::mutex &mtx,
 	                             std::condition_variable &cv,
 	                             std::atomic<bool> &done,
-	                             std::atomic<mpack_error_t> &error);
+	                             std::atomic<mpack_error_t> &error,
+	                             tx_stream_ingress *ring,
+	                             std::uint32_t &pending_credit);
 
 	// methods to support simulation; most efficient to inline them
 	inline void wr32(volatile uint32_t *addr, uint32_t data);

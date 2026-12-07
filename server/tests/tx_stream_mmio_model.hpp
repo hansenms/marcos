@@ -8,7 +8,6 @@
 #include <deque>
 #include <limits>
 #include <stdexcept>
-#include <vector>
 
 // Event-level Marga MMIO model for the TX streaming wire regression. The model
 // checks BRAM word order and synthesizes I/Q data. It does not model hardware
@@ -19,11 +18,19 @@ public:
     static constexpr std::uint64_t never = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t ticks = 0;
 
+    void accelerate(bool omit_samples) {
+        fast_clock = true;
+        skip_samples = omit_samples;
+    }
+
     void begin(const void *program, std::size_t count, bool streamed) {
         require(idle() && samples.empty(), "New program armed with the previous run active");
         arrived_final = true;
-        expected.resize(count);
-        if (count) std::memcpy(expected.data(), program, count * sizeof(expected[0]));
+        legacy_program = static_cast<const char *>(program);
+        expected.clear();
+        expected_first = 0;
+        expected_end = count;
+        digest = 14695981039346656037ull;
         streaming = streamed;
         initial_fill = streamed ? ring : 0;
         for (auto &cell : memory) cell = {};
@@ -40,12 +47,13 @@ public:
         arrived_final = false;
     }
 
-    void append_general(const char *program, std::size_t count, bool final) {
-        const auto first = expected.size();
-        require(count >= first, "General simulated instructions regressed");
-        if (count > first) {
-            expected.resize(count);
-            std::memcpy(expected.data() + first, program + first * 4, (count - first) * 4);
+    template <class ReadWord>
+    void append_general(ReadWord read_word, std::size_t count, bool final) {
+        require(count >= expected_end, "General simulated instructions regressed");
+        // Snapshot new ingress words before the production refill may reclaim
+        // their ARM slots. Keep only the unconsumed portion in this test oracle.
+        for (; expected_end < count; ++expected_end) {
+            expected.push_back(read_word(expected_end));
         }
         arrived_final = final;
     }
@@ -53,7 +61,11 @@ public:
     bool idle() const { return state == 0 && control == 0; }
 
     void step() {
-        if (state) advance(std::min({ticks + 8192, issue, next_sample, next_rx_effect()}));
+        // The accelerated fixture can skip a WAIT when
+        // BRAM has ample data to execute the next instruction. Near an input
+        // frontier retain the normal paced loop to let the sender progress.
+        const auto stop_at = fast_clock && committed >= decoded + 128 ? issue : ticks + 8192;
+        if (state) advance(std::min({stop_at, issue, next_sample, next_rx_effect()}));
     }
 
     std::uint32_t rd32(std::uint32_t address) {
@@ -103,14 +115,25 @@ private:
     struct rx_effect { std::uint64_t tick; std::uint32_t value; };
     static constexpr std::uint32_t finish = 0x01000000;
     std::array<slot, ring> memory{};
-    std::vector<std::uint32_t> expected;
+    const char *legacy_program = nullptr;
+    std::deque<std::uint32_t> expected;
+    std::size_t expected_first = 0, expected_end = 0;
+    std::uint64_t digest = 0;
     std::deque<rx_effect> rx_events;
     std::deque<std::uint32_t> samples;
     std::size_t initial_fill = 0, committed = 0, decoded = 0, windows = 0, emitted = 0;
     unsigned control = 0, state = 0, rx_value = 0, sample_ticks = 512;
     std::uint32_t gradient_msb = 0;
     std::uint64_t start = 0, issue = never, next_sample = never;
-    bool streaming = false, stop = false, arrived_final = true;
+    bool streaming = false, stop = false, arrived_final = true, fast_clock = false, skip_samples = false;
+
+    std::uint32_t expected_word(std::size_t ordinal) const {
+        require(ordinal >= expected_first && ordinal < expected_end, "Missing expected instruction");
+        if (streaming) return expected[ordinal - expected_first];
+        std::uint32_t value = 0;
+        std::memcpy(&value, legacy_program + ordinal * sizeof(value), sizeof(value));
+        return value;
+    }
 
     static void require(bool good, const char *reason) {
         if (!good) throw std::runtime_error(reason);
@@ -125,15 +148,15 @@ private:
         }
         const auto ordinal = committed + ((index + ring - committed % ring) % ring);
         require(ordinal < ring || decoded >= ordinal - ring + 4, "Overwrite of a live BRAM slot");
-        if (streaming && word == finish && (!arrived_final || ordinal + 1 < expected.size())) {
-            require(ordinal <= expected.size(), "Sentinel beyond the validated input");
+        if (streaming && word == finish && (!arrived_final || ordinal + 1 < expected_end)) {
+            require(ordinal <= expected_end, "Sentinel beyond the validated input");
             memory[index] = {never, finish};
             return;
         }
-        require(ordinal < expected.size(), "Write beyond the modeled program");
-        require(word == expected[ordinal], "Incorrect BRAM write");
+        require(ordinal < expected_end, "Write beyond the modeled program");
+        require(word == expected_word(ordinal), "Incorrect BRAM write");
         memory[index] = {ordinal, word};
-        while (committed < expected.size() && memory[committed % ring].ordinal == committed) ++committed;
+        while (committed < expected_end && memory[committed % ring].ordinal == committed) ++committed;
     }
 
     std::uint64_t next_rx_effect() const { return rx_events.empty() ? never : rx_events.front().tick; }
@@ -141,7 +164,7 @@ private:
     void apply_rx(std::uint32_t value) {
         if ((value & 0x100) && !(rx_value & 0x100)) {
             ++windows;
-            next_sample = ticks;
+            if (!skip_samples) next_sample = ticks;
         } else if (!(value & 0x100) && (rx_value & 0x100)) {
             next_sample = never;
         }
@@ -151,6 +174,7 @@ private:
     void halt() {
         state = 8;
         issue = never;
+        std::fprintf(stderr, "SIM_WORD_DIGEST %016llx\n", static_cast<unsigned long long>(digest));
         std::fprintf(stderr, "SIM_RUN %d %zu %zu %zu %zu %llu %d\n", int(streaming),
                      decoded, committed, windows, emitted,
                      static_cast<unsigned long long>(ticks - start), int(stop));
@@ -163,9 +187,14 @@ private:
             stop = true;
             return halt();
         }
-        require(decoded < expected.size() && cell.ordinal == decoded && cell.word == expected[decoded],
+        require(decoded < expected_end && cell.ordinal == decoded && cell.word == expected_word(decoded),
                 "Stale, uncommitted, or different instruction fetched");
+        digest = (digest ^ cell.word) * 1099511628211ull;
         ++decoded;
+        if (streaming) {
+            expected.pop_front();
+            ++expected_first;
+        }
         if (cell.word >> 31) {
             const auto buffer = (cell.word >> 24) & 31;
             if (buffer == 3 && (cell.word & 0xFFFF))
@@ -179,7 +208,7 @@ private:
             issue = ticks + (cell.word & 0xFFFFFF) + 3;
             return;
         } else if (cell.word == finish) {
-            require(arrived_final && decoded == expected.size(), "Early program FINISH");
+            require(arrived_final && decoded == expected_end, "Early program FINISH");
             return halt();
         } else {
             require(cell.word == 0, "Unsupported modeled control instruction");

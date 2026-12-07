@@ -146,12 +146,25 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		sa.get_command_and_start_reply("resident_tx_modes", status);
 		if (status == 1) {
 			++commands_understood;
-			mpack_start_map(wr, 2);
+			mpack_start_map(wr, 3);
 			mpack_write_kv(wr, "version", 1);
 			mpack_write_cstr(wr, "general");
 			mpack_start_map(wr, 5);
 			mpack_write_kv(wr, "protocol", "TXS1");
 			mpack_write_kv(wr, "max_words", uint32_t(tx_stream_ingress::max_words));
+			mpack_write_kv(wr, "max_frame_words", uint32_t(tx_stream_ingress::max_frame_words));
+			mpack_write_kv(wr, "min_start_ticks", uint32_t(tx_stream_ingress::min_start_ticks));
+			mpack_write_cstr(wr, "park_words");
+			mpack_start_array(wr, tx_stream_ingress::park_words.size());
+			for (const auto word : tx_stream_ingress::park_words) mpack_write_u32(wr, word);
+			mpack_finish_array(wr);
+			mpack_finish_map(wr);
+			mpack_write_cstr(wr, "general_ring");
+			mpack_start_map(wr, 7);
+			mpack_write_kv(wr, "protocol", "TXS2");
+			mpack_write_kv(wr, "max_words", uint32_t(tx_stream_ingress::max_ring_program_words));
+			mpack_write_kv(wr, "buffer_words", uint32_t(tx_stream_ingress::ring_buffer_words));
+			mpack_write_kv(wr, "max_prefill_words", uint32_t(tx_stream_ingress::max_prefill_words));
 			mpack_write_kv(wr, "max_frame_words", uint32_t(tx_stream_ingress::max_frame_words));
 			mpack_write_kv(wr, "min_start_ticks", uint32_t(tx_stream_ingress::min_start_ticks));
 			mpack_write_cstr(wr, "park_words");
@@ -360,6 +373,11 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		std::atomic<bool> rx_stream_done{false};
 		std::atomic<mpack_error_t> rx_stream_error{mpack_ok};
 		std::thread rx_streaming_thread;
+		tx_stream_ingress *const ring = tx_stream && tx_stream->uses_ring() ? tx_stream : nullptr;
+		constexpr auto credit_step = std::max(std::size_t(1), std::min(
+			tx_stream_ingress::max_frame_words, tx_stream_ingress::ring_buffer_words / 4));
+		std::uint32_t scheduled_credit = ring ? ring->initial_credit() : 0;
+		std::uint32_t pending_credit = scheduled_credit;
 
 		for (size_t i = 0; i < rx_chunk_pool_size; ++i) {
 			rx_chunk_pool_storage[i].reserve(chunk_threshold * 2);
@@ -380,7 +398,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			                                  std::ref(rx_stream_mtx),
 			                                  std::ref(rx_stream_cv),
 			                                  std::ref(rx_stream_done),
-			                                  std::ref(rx_stream_error));
+			                                  std::ref(rx_stream_error), ring,
+			                                  std::ref(pending_credit));
 		}
 
 		const auto now = [] {
@@ -515,6 +534,20 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 				}
 			}
 
+			// Keep the refill guard's timing anchor and all instructions not yet fenced into BRAM.
+			if (ring && !ring->finalized()) {
+				const auto credit = ring->reclaim(deadline.first_needed(mem_offset / 4));
+				if (credit > scheduled_credit &&
+				    (credit - scheduled_credit >= credit_step || credit == ring->total() / 4)) {
+					std::unique_lock<std::mutex> lock(rx_stream_mtx, std::try_to_lock);
+					if (lock.owns_lock()) {
+						pending_credit = scheduled_credit = credit;
+						lock.unlock();
+						rx_stream_cv.notify_one();
+					}
+				}
+			}
+
 			// Read out RX
 			unsigned rx_locs = read_rx(active_chunk->rx0_i, active_chunk->rx0_q,
 			                           active_chunk->rx1_i, active_chunk->rx1_q, rx_reads_per_loop);
@@ -570,8 +603,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			if (rx_streaming) {
 				mpack_error_t err = rx_stream_error.load();
 				if (err != mpack_ok) {
-					sa.add_error(std::string("RX stream write failed: ")
-					             + mpack_error_to_string(err));
+					const auto context = ring ? "TXS2 response write failed: " : "RX stream write failed: ";
+					sa.add_error(std::string(context) + mpack_error_to_string(err));
 					break;
 				}
 			}
@@ -657,6 +690,10 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			}
 			rx_stream_cv.notify_one();
 			rx_streaming_thread.join();
+			if (ring) {
+				sa.add_info("TXS2 ARM peak buffered words: " + std::to_string(ring->peak_buffered_words())
+				            + ", credit updates sent: " + std::to_string(ring->sent_credit_updates()));
+			}
 			if (tx_stream && finished && rx_stream_error.load() != mpack_ok)
 				sa.add_error(std::string("TX streaming final Rx send failed: ") +
 				             mpack_error_to_string(rx_stream_error.load()));
@@ -1143,7 +1180,9 @@ void hardware::rx_stream_thread(int fd,
                                 std::mutex &mtx,
                                 std::condition_variable &cv,
                                 std::atomic<bool> &done,
-                                std::atomic<mpack_error_t> &error) {
+                                std::atomic<mpack_error_t> &error,
+                                tx_stream_ingress *ring,
+                                std::uint32_t &pending_credit) {
 	const size_t buf_size = 1024 * 1024; // 1MB serialization buffer
 	std::vector<char> buf(buf_size);
 	uint32_t chunk_index = 0;
@@ -1160,16 +1199,43 @@ void hardware::rx_stream_thread(int fd,
 		mpack_finish_array(&w);
 	};
 
+	std::uint32_t sent_credit = ring ? ring->initial_credit() : 0;
+	bool last_was_credit = false;
 	while (true) {
 		rx_chunk *chunk = nullptr;
+		std::uint32_t credit = 0;
 		{
 			std::unique_lock<std::mutex> lock(mtx);
-			cv.wait(lock, [&] { return !send_queue.empty() || done.load(); });
+			cv.wait(lock, [&] {
+				return !send_queue.empty() || done.load() || pending_credit > sent_credit;
+			});
 			if (send_queue.empty() && done.load()) {
 				break;
 			}
-			chunk = send_queue.front();
-			send_queue.pop();
+			if (!done.load() && pending_credit > sent_credit && (!last_was_credit || send_queue.empty())) {
+				credit = pending_credit;
+			} else {
+				chunk = send_queue.front();
+				send_queue.pop();
+			}
+		}
+
+		last_was_credit = credit != 0;
+		if (credit) {
+			ring->advertise_credit(credit);
+			mpack_start_array(&w, 3);
+			mpack_write_cstr(&w, "tx_credit");
+			mpack_write_bin(&w, ring->token().data(), ring->token().size());
+			mpack_write_u32(&w, credit);
+			mpack_finish_array(&w);
+			mpack_writer_flush_message(&w);
+			if (mpack_writer_error(&w) != mpack_ok) {
+				error.store(mpack_writer_error(&w));
+				break;
+			}
+			ring->record_credit_update();
+			sent_credit = credit;
+			continue;
 		}
 
 		mpack_start_array(&w, 3);

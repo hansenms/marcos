@@ -13,7 +13,7 @@ from queue import Full, Queue
 from select import select
 import socket
 import struct
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
@@ -25,13 +25,18 @@ _FINISH = b'\x00\x00\x00\x01'
 _BEGIN = struct.Struct('>4s16sII4I')
 _FRAME = struct.Struct('>4sII')
 _READY = struct.Struct('>16sIQ')
+_RING_READY = struct.Struct('>16sIQQI')
 _MAX_WORDS = 16_777_216
+_MAX_RING_TOTAL_WORDS = 64 * 1024**2
+_MAX_RING_WORDS = 1024**2
 _MAX_FRAME_WORDS = 16_384
 _MAX_PREFILL_WORDS = 65_531
 _MIN_START_TICKS = 6_250_000
 _PARK_WORDS = (0x00088000, 0x00098000, 0x000A8000, 0x000B8000)
 _READ_SIZE = 64 * 1024
 _MAX_RX_BUFFER = 80 * 1024**2
+_MAX_RING_RX_BATCHES = 8
+_MAX_PACKET_BUFFER = 8 * 1024**2
 _END_OF_PRODUCER = object()
 
 
@@ -63,15 +68,27 @@ class TxStreamCapabilities:
     min_start_ticks: int
     park_words: tuple[int, int, int, int]
     idle: bool
+    protocol: str = 'TXS1'
+    buffer_words: int | None = None
+    max_prefill_words: int | None = None
 
     def __post_init__(self):
-        if (type(self.max_words) is not int or not 2 <= self.max_words <= _MAX_WORDS
+        max_words = _MAX_RING_TOTAL_WORDS if self.protocol == 'TXS2' else _MAX_WORDS
+        if (self.protocol not in ('TXS1', 'TXS2')
+                or type(self.max_words) is not int or not 2 <= self.max_words <= max_words
                 or type(self.max_frame_words) is not int or not 1 <= self.max_frame_words <= _MAX_FRAME_WORDS
                 or type(self.min_start_ticks) is not int or not 1 <= self.min_start_ticks < 2**64
                 or not isinstance(self.park_words, tuple) or len(self.park_words) != 4
                 or any(type(word) is not int or not 0 <= word < 2**32 for word in self.park_words)
                 or type(self.idle) is not bool):
             raise ValueError('Invalid TX streaming capabilities.')
+        if self.protocol == 'TXS2':
+            if (type(self.buffer_words) is not int or not 2 <= self.buffer_words <= _MAX_RING_WORDS
+                    or type(self.max_prefill_words) is not int
+                    or not 2 <= self.max_prefill_words <= _MAX_PREFILL_WORDS):
+                raise ValueError('Invalid circular TX streaming buffer or prefill limits.')
+        elif self.buffer_words is not None or self.max_prefill_words is not None:
+            raise ValueError('Circular TX streaming limits require TXS2.')
 
 
 @dataclass(frozen=True)
@@ -79,6 +96,8 @@ class TxStreamReady:
     run_id: str
     admitted_words: int
     programmed_ticks: int
+    fpga_prefill_ticks: int | None = None
+    credit_words: int | None = None
 
 
 @dataclass(frozen=True)
@@ -119,11 +138,12 @@ def _packet_body(packet):
     return replies, status
 
 
-def query_tx_stream(sock: socket.socket, *, timeout=2.0) -> TxStreamCapabilities:
+def query_tx_stream(sock: socket.socket, *, timeout=2.0, prefer_ring=False) -> TxStreamCapabilities:
     """Read TX streaming limits and FPGA idle on a fresh connected status socket.
 
     The caller closes this socket and opens a separate run connection. This
     status observation does not reserve the board. Ready checks idle again.
+    Request ``prefer_ring=True`` to require the circular TXS2 protocol.
     """
     previous = sock.gettimeout()
     sock.settimeout(_timeout(timeout))
@@ -147,17 +167,23 @@ def query_tx_stream(sock: socket.socket, *, timeout=2.0) -> TxStreamCapabilities
         if status.get('errors'):
             raise TxStreamRejected('MaRCoS did not report TX streaming capabilities.')
         modes = replies.get('resident_tx_modes')
-        general = modes.get('general') if isinstance(modes, dict) and modes.get('version') == 1 else None
-        if not isinstance(general, dict) or general.get('protocol') != 'TXS1':
+        protocol, mode = ('TXS2', 'general_ring') if prefer_ring else ('TXS1', 'general')
+        general = modes.get(mode) if isinstance(modes, dict) and modes.get('version') == 1 else None
+        if not isinstance(general, dict) or general.get('protocol') != protocol:
+            if prefer_ring:
+                raise TxStreamRejected('MaRCoS does not advertise circular TX streaming (TXS2).')
             raise TxStreamRejected('MaRCoS does not advertise TX streaming.')
         registers, rx_state = replies.get('regstatus'), replies.get('regrd')
         if (not isinstance(registers, list) or not registers or type(registers[0]) is not int
                 or type(rx_state) is not int or not isinstance(general.get('park_words'), list)):
             raise TxStreamRejected('MaRCoS reported an invalid TX streaming board state.')
         try:
-            return TxStreamCapabilities(general.get('max_words'), general.get('max_frame_words'),
-                                    general.get('min_start_ticks'), tuple(general['park_words']),
-                                    registers[0] >> 24 == 0 and rx_state & 3 == 0)
+            return TxStreamCapabilities(
+                general.get('max_words'), general.get('max_frame_words'), general.get('min_start_ticks'),
+                tuple(general['park_words']), registers[0] >> 24 == 0 and rx_state & 3 == 0,
+                protocol=protocol, buffer_words=general.get('buffer_words') if prefer_ring else None,
+                max_prefill_words=general.get('max_prefill_words') if prefer_ring else None,
+            )
         except ValueError as error:
             raise TxStreamRejected('MaRCoS reported invalid TX streaming limits.') from error
     finally:
@@ -201,6 +227,40 @@ def _rx_packet(packet, index):
     return samples, counts
 
 
+class _CreditWindow:
+    """Track absolute word credit and reserve each outgoing frame before writing it."""
+
+    def __init__(self, total_words, buffer_words, admitted_words, limit):
+        self.total_words, self.buffer_words = total_words, buffer_words
+        self.reserved, self.limit = admitted_words, limit
+        self.changed = Condition()
+
+    def advance(self, packet, token):
+        if len(packet) != 3 or type(packet[1]) is not bytes or packet[1] != token:
+            raise TxStreamError('TX streaming credit does not match this run.')
+        limit = packet[2]
+        with self.changed:
+            if (type(limit) is not int or not self.limit < limit
+                    <= min(self.total_words, self.reserved + self.buffer_words)):
+                raise TxStreamError('Invalid TX streaming credit limit.')
+            self.limit = limit
+            self.changed.notify()
+
+    def reserve(self, count, cancel, done):
+        # The producer waits here without owning the write lock. Stop and
+        # heartbeats can still write when the device grants no data credit.
+        with self.changed:
+            while True:
+                if cancel.is_set() or done.is_set():
+                    raise TxStreamCancelled('TX streaming instruction production canceled.')
+                available = self.limit - self.reserved
+                if available > 0:
+                    count = min(count, available)
+                    self.reserved += count
+                    return count
+                self.changed.wait(.05)
+
+
 class _Session:
     def __init__(self, sock, caps, capacity, admission, cancel):
         self.sock, self.caps = sock, caps
@@ -215,6 +275,7 @@ class _Session:
         self.producer_error = None
         self.control_error = None
         self.counts = [0, 0]
+        self.credit = None
 
     def _send(self, packet):
         with self.write_lock:
@@ -228,14 +289,19 @@ class _Session:
         limit = self.capacity - 1 if self.start_attempted else min(self.capacity - 1, self.admission)
         if self.offset + len(payload) // 4 > limit:
             raise ValueError('TX streaming instruction data exceed the word limit.')
-        size = self.caps.max_frame_words * 4
-        for start in range(0, len(payload), size):
-            part = payload[start:start + size]
-            count = len(part) // 4
-            self._send(_FRAME.pack(b'DATA', self.offset, count) + part)
+        start = 0
+        while start < len(payload):
+            count = min(self.caps.max_frame_words, (len(payload) - start) // 4)
+            if self.credit is not None:
+                count = self.credit.reserve(count, self.cancel, self.done)
+            end = start + count * 4
+            self._send(_FRAME.pack(b'DATA', self.offset, count) + payload[start:end])
             self.offset += count
+            start = end
 
     def finish(self):
+        if self.credit is not None:
+            self.credit.reserve(1, self.cancel, self.done)
         with self.write_lock:
             if self.done.is_set() or self.cancel.is_set():
                 raise TxStreamCancelled('TX streaming instruction production canceled.')
@@ -259,7 +325,8 @@ class _Session:
         return data
 
     def handshake(self, startup, precompiled, timeout, on_ready):
-        self._send(_BEGIN.pack(b'TXS1', self.run_token, self.capacity, self.admission, *self.caps.park_words))
+        self._send(_BEGIN.pack(self.caps.protocol.encode('ascii'), self.run_token, self.capacity,
+                               self.admission, *self.caps.park_words))
         self.data(startup[:-4] if precompiled else startup)
         if precompiled:
             self.finish()
@@ -272,12 +339,27 @@ class _Session:
             raise TxStreamRejected(self._read_exact(size, end).decode('utf-8', errors='replace'))
         if magic != b'RDYG':
             raise TxStreamRejected('MaRCoS did not confirm the requested TX streaming prefix.')
-        token, words, ticks = _READY.unpack(self._read_exact(_READY.size, end))
-        partial_prefill = not precompiled or self.admission > _MAX_PREFILL_WORDS
+        prefill_ticks = credit_words = None
+        max_prefill_words = _MAX_PREFILL_WORDS
+        if self.caps.protocol == 'TXS2':
+            token, words, ticks, prefill_ticks, credit_words = _RING_READY.unpack(
+                self._read_exact(_RING_READY.size, end),
+            )
+            max_prefill_words = self.caps.max_prefill_words
+            if (prefill_ticks > ticks
+                    or words <= max_prefill_words and prefill_ticks != ticks
+                    or credit_words != min(self.capacity, self.caps.buffer_words)):
+                raise TxStreamRejected('MaRCoS Ready did not confirm the circular TX buffer and prefill.')
+        else:
+            token, words, ticks = _READY.unpack(self._read_exact(_READY.size, end))
+        partial_prefill = not precompiled or self.admission > max_prefill_words
+        reserve_ticks = ticks if prefill_ticks is None else prefill_ticks
         if (token != self.run_token or words != self.admission
-                or (partial_prefill and ticks < self.caps.min_start_ticks)):
+                or (partial_prefill and reserve_ticks < self.caps.min_start_ticks)):
             raise TxStreamRejected('MaRCoS Ready did not confirm this run and its starting reserve.')
-        ready = TxStreamReady(token.hex(), words, ticks)
+        if credit_words is not None:
+            self.credit = _CreditWindow(self.capacity, self.caps.buffer_words, words, credit_words)
+        ready = TxStreamReady(token.hex(), words, ticks, prefill_ticks, credit_words)
         if on_ready is not None:
             on_ready(ready)
         if self.cancel.is_set():
@@ -348,6 +430,9 @@ class _Session:
                     continue
             return False
 
+        # On TXS2, handle credit on the reader thread even when the caller
+        # is processing ADC samples. Queue decoded RX and terminal batches.
+        decoder = _decoder(_MAX_PACKET_BUFFER) if self.credit is not None else None
         try:
             deadline = monotonic() + timeout
             while not self.done.is_set():
@@ -357,22 +442,47 @@ class _Session:
                 if not select([self.sock], [], [], min(.1, remaining))[0]:
                     continue
                 data = self.sock.recv(_READ_SIZE)
-                if not data or not enqueue(data):
+                if not data:
                     break
                 deadline = monotonic() + timeout
-        except (OSError, ValueError) as error:
+                if decoder is None:
+                    if not enqueue(data):
+                        break
+                    continue
+                decoder.feed(data)
+                responses = []
+                terminal = False
+                try:
+                    for packet in decoder:
+                        if isinstance(packet, list) and packet and packet[0] == 'tx_credit':
+                            self.credit.advance(packet, self.run_token)
+                            continue
+                        responses.append(packet)
+                        if isinstance(packet, list) and packet and packet[0] == 128:
+                            terminal = True
+                            break
+                finally:
+                    queued = not responses or enqueue(responses)
+                if terminal or not queued:
+                    break
+        except (OSError, ValueError, TxStreamError, msgpack.UnpackException) as error:
+            if self.credit is not None:
+                self.close_write()
             enqueue(error)
         finally:
             enqueue(None)
 
     def receive(self, ready, packets, on_rx, expected_pairs):
-        decoder = _decoder(8 * 1024**2)
+        decoder = _decoder(_MAX_PACKET_BUFFER) if self.credit is None else None
         index = 0
         while (data := packets.get()) is not None:
             if isinstance(data, Exception):
                 raise data
-            decoder.feed(data)
-            for reply in decoder:
+            responses = data
+            if decoder is not None:
+                decoder.feed(data)
+                responses = decoder
+            for reply in responses:
                 if isinstance(reply, list) and len(reply) == 3 and type(reply[0]) is int and reply[0] == 3:
                     samples, counts = _rx_packet(reply, index)
                     total = [old + received for old, received in zip(self.counts, counts, strict=True)]
@@ -420,8 +530,10 @@ def run_tx_stream(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] 
     the preloaded words in ``startup`` and an iterable of later pieces in
     ``tail``. Those pieces must end in one FINISH and stop yielding there.
     The latter form also requires ``capacity_words``, an upper bound including
-    FINISH. A caller-owned socket is used once and never retried. The function
-    releases its write side on return. The caller closes the socket. The
+    FINISH. Pass capabilities from a ring query to select TXS2 and keep the
+    startup within its advertised buffer. Without capabilities, this
+    function uses TXS1. A caller-owned socket is used once and never retried.
+    The function releases its write side on return. The caller closes the socket. The
     caller's ``park_words`` must match the negotiated configuration. The
     default values match the original TX streaming GPA-FHDO configuration.
 
@@ -454,6 +566,8 @@ def run_tx_stream(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] 
     if (type(capacity_words) is not int or not 2 <= admission <= capacity_words <= caps.max_words
             or not precompiled and admission == capacity_words):
         raise ValueError('Invalid TX streaming startup or capacity word count.')
+    if caps.buffer_words is not None and admission > caps.buffer_words:
+        raise ValueError('TX streaming startup exceeds the advertised circular buffer.')
     if expected_pairs is not None and (not isinstance(expected_pairs, tuple) or len(expected_pairs) != 2
                                        or any(type(n) is not int or n < 0 for n in expected_pairs)):
         raise ValueError('Expected receive counts must be two nonnegative integers.')
@@ -469,7 +583,8 @@ def run_tx_stream(sock: socket.socket, startup: bytes, *, tail: Iterable[bytes] 
     sock.settimeout(send_timeout)
     try:
         ready = session.handshake(startup, precompiled, ready_timeout, on_ready)
-        packets = Queue(maxsize=_MAX_RX_BUFFER // _READ_SIZE)
+        queue_limit = _MAX_RX_BUFFER // _READ_SIZE if session.credit is None else _MAX_RING_RX_BATCHES
+        packets = Queue(maxsize=queue_limit)
         tasks = [(session.read_socket, (packets, receive_timeout)), (session.supervise, ())]
         if not precompiled:
             tasks.append((session.produce, (tail,)))
