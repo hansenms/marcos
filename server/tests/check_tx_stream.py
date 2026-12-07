@@ -413,6 +413,69 @@ def cyclic(port, program, buffer_words, *, initial_rx):
                      'frames_crossing_arm_boundary': session.frame_wraps}
 
 
+def cyclic_refill_stall(port, program, buffer_words, *, partial_frame):
+    # The first full lap must already have been reclaimed before a frame
+    # reaching the next physical boundary can fit under an advertised credit.
+    cutoff = 2 * buffer_words - 17
+    frame_words = 34
+    partial_bytes = 20 * 4 + 2
+    with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
+        session = Session(sock, program, ring_words=buffer_words)
+        session.preload()
+        session.ready()
+        session.start()
+        waiting_for_tail = False
+        sending_heartbeats = None
+        heartbeat_count = 0
+        done = Event()
+
+        def ping():
+            nonlocal heartbeat_count
+            session.frame(b'PING')
+            heartbeat_count += 1
+
+        def heartbeat():
+            while not done.wait(0.01):
+                try:
+                    ping()
+                except OSError:
+                    return
+
+        def feed_until_stall():
+            nonlocal waiting_for_tail, sending_heartbeats
+            if waiting_for_tail:
+                return
+            session.data_through(min(session.limit, cutoff))
+            if session.cursor != cutoff or session.limit < cutoff + frame_words:
+                return
+            waiting_for_tail = True
+            ping()
+            if partial_frame:
+                words = program.words[cutoff:cutoff + frame_words]
+                payload = struct.pack(f'<{frame_words}I', *words)
+                assert (cutoff + partial_bytes // 4) // buffer_words > cutoff // buffer_words
+                # PING would be parsed as DATA inside an unfinished payload.
+                # Leave the socket open and deliberately send no other bytes.
+                session.frame(b'DATA', cutoff, frame_words, payload[:partial_bytes])
+            else:
+                sending_heartbeats = Thread(target=heartbeat, daemon=True)
+                sending_heartbeats.start()
+
+        try:
+            result = read_rx(session.replies(on_credit=feed_until_stall))
+        finally:
+            done.set()
+            if sending_heartbeats is not None:
+                sending_heartbeats.join(timeout=1)
+    assert waiting_for_tail and session.cursor == cutoff and heartbeat_count > 0
+    assert session.limit >= cutoff + frame_words
+    assert result['raw_pairs'] == 6144, result
+    assert any('refill deadline' in message or 'FINISH sentinel' in message
+               for message in result['status']['errors']), result
+    return result | {'last_complete_word': cutoff, 'heartbeat_frames_sent': heartbeat_count,
+                     'partial_data_bytes_sent': partial_bytes if partial_frame else 0}
+
+
 def reject_ring_admission(port, program, buffer_words):
     too_many = Program(program.words, buffer_words + 1, program.windows, program.pairs)
     with socket.create_connection((LOOPBACK, port), timeout=12) as sock:
@@ -579,7 +642,8 @@ def check(port, log_path):
                 assert (decoded, committed, windows, pairs) == (len(program.words), len(program.words),
                                                                   program.windows, program.pairs), (label, trace)
             elif active_ring_fault:
-                assert 0 <= decoded <= committed <= program.admission < len(program.words), (label, trace)
+                frontier = result.get('last_complete_word', program.admission)
+                assert 0 <= decoded <= committed <= frontier < len(program.words), (label, trace)
             else:
                 assert 0 < decoded <= committed <= program.admission < len(program.words), (label, trace)
             (digest,) = digests
@@ -629,6 +693,14 @@ def check(port, log_path):
     run('arm_ring_finish_without_credit',
         lambda: cyclic_control_at_limit(port, finish_at_limit, ARM_TEST_RING_WORDS, invalid_finish=True),
         program=finish_at_limit, streamed=True, stopped=True, active_ring_fault=True)
+    stall_program = arm_ring_program(ARM_TEST_RING_WORDS, initial_rx=True)
+    for partial_frame in (False, True):
+        label = 'arm_ring_partial_frame_after_wrap' if partial_frame else 'arm_ring_late_after_wrap'
+        stalled = run(label, lambda: cyclic_refill_stall(port, stall_program, ARM_TEST_RING_WORDS,
+                                                       partial_frame=partial_frame),
+                      program=stall_program, streamed=True, stopped=True, active_ring_fault=True)
+        _, decoded, committed, *_ = stalled['model']
+        assert ARM_TEST_RING_WORDS < decoded <= committed == stalled['last_complete_word'], (label, stalled)
     recovered = run('arm_ring_recovery', lambda: cyclic_recovery(port, short, ARM_TEST_RING_WORDS),
                     program=short, streamed=True)
     assert recovered['model'][1:] == results['short_whole']['model'][1:]
@@ -820,7 +892,7 @@ def main():
                                        'no_flag': default_limit, 'explicit_32_mib': explicit_limit}
     result['server_version'] = version
     result['scope'] = 'localhost protocol and synthetic MMIO'
-    assert len(result["runs"]) == 26
+    assert len(result["runs"]) == 28
     if args.output:
         args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print(f"PASS TX streaming conformance and legacy calibration preservation ({len(result['runs'])} cases)")
