@@ -4,6 +4,7 @@
 
 import socket, time, warnings
 from collections.abc import Iterator
+from dataclasses import dataclass
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -17,6 +18,24 @@ import pdb
 st = pdb.set_trace
 
 ######## TODO: configure the final buffers as well, whether in marcompile or elsewhere
+
+@dataclass(frozen=True)
+class CompilerInputs:
+    """Normalized input to the MaRCoS instruction encoders.
+
+    Channel times and buffer latencies are in FPGA ticks. Channel values and
+    initial buffers are already encoded for the selected gradient board.
+    Receive sample times are in microseconds, and DDS frequencies are in MHz.
+    """
+
+    channels: dict[str, tuple[np.ndarray, np.ndarray]]
+    grad_board: GradBoard
+    initial_bufs: np.ndarray
+    latencies: np.ndarray
+    rx_cic_factors: tuple[float, float]
+    rx_sample_times_us: tuple[float, float]
+    lo_frequencies_mhz: tuple[float, float, float]
+
 
 class Experiment:
     """Wrapper class for managing an entire experimental sequence
@@ -269,33 +288,37 @@ class Experiment:
 
         return intdict
 
+    @staticmethod
+    def _merge_intdict(channels, updates, append):
+        for name, (times, values) in updates.items():
+            if append and name in channels:
+                old_times, old_values = channels[name]
+                channels[name] = (np.append(old_times, times), np.append(old_values, values))
+            else:
+                channels[name] = (times, values)
+
     def add_intdict(self, seq_intdict, append=True):
-        """ Add an integer-format dictionary to the sequence, or replace the old (time, value) tuples with new ones """
+        """Add or replace integer-format sequence events."""
         if self._seq is None:
             self._seq = {}
-
-        for name, sb in seq_intdict.items():
-            if name in self._seq.keys() and append:
-                a, b = self._seq[name]
-                self._seq[name] = ( np.append(a, sb[0]), np.append(b, sb[1]) )
-            else:
-                self._seq[name] = sb
+        self._merge_intdict(self._seq, seq_intdict, append)
+        self._seq_compiled = False
 
     def add_flodict(self, flodict, append=True):
         """ Add a floating-point dictionary to the sequence """
         assert self._csv is None, "Cannot replace the dictionary for an Experiment class created from a CSV"
         self.add_intdict(self.flo2int(flodict), append)
-        self._seq_compiled = False
 
-    def compile(self):
-        """Convert either dictionary or CSV file into machine code, with
-        extra machine code at the start to ensure the system is initialised to
-        the correct state.
+    def prepare_compiler_inputs(self) -> CompilerInputs:
+        """Return a snapshot for encoding the experiment's sequence dictionary.
 
-        Initially, configure the RX rates and set the LEDs.
-        Remainder of the sequence will be as programmed.
+        Includes the same RX, DDS and LED initialization used by compile().
+        The returned arrays are independent of the experiment. This method
+        does not encode instructions or communicate with the server.
         """
+        return self._prepare_compiler_inputs(copy_arrays=True)
 
+    def _prepare_compiler_inputs(self, *, copy_arrays: bool) -> CompilerInputs:
         # RX and LO configuration
         tstart = 50 # cycles before doing anything
         rx_wait = 50 # cycles to run RX before setting rate, then later resetting again
@@ -312,12 +335,9 @@ class Experiment:
                        }
 
         # Set CIC decimation rate and internal shift, if necessary, and calculate CIC scale correction
-        rx0_words, self._rx0_cic_factor = fc.cic_words(self._rx_divs[0], self._set_cic_shift)
-        rx1_words, self._rx1_cic_factor = fc.cic_words(self._rx_divs[1], self._set_cic_shift)
-        if not self._fix_cic_scale: # clear the correction factor
-            self._rx0_cic_factor = 1
-            self._rx1_cic_factor = 1
-        rx0r_st = tstart + rx_wait
+        rx0_words, rx0_cic_factor = fc.cic_words(self._rx_divs[0], self._set_cic_shift)
+        rx1_words, rx1_cic_factor = fc.cic_words(self._rx_divs[1], self._set_cic_shift)
+        cic_factors = (float(rx0_cic_factor), float(rx1_cic_factor)) if self._fix_cic_scale else (1.0, 1.0)
         wds = len(rx0_words)
         ar0 = np.arange(wds, dtype=int)
         ar1 = np.arange(wds + 1, dtype=int)
@@ -354,15 +374,37 @@ class Experiment:
             led_vals = np.linspace(1, 256, led_steps).astype(np.uint32)
             initial_cfg.update({ 'leds': (led_times, led_vals) }) # should overlap with any previous LED settings
 
-        # do not clear relevant dictionary values if user-defined configuration of init parameters at runtime is allowed
-        self.add_intdict(initial_cfg, append=self._allow_user_init_cfg)
+        # Keep generated events out of the input so repeated preparation or
+        # recompilation does not accumulate initialization events.
+        channels = {} if self._seq is None else self._seq.copy()
+        self._merge_intdict(channels, initial_cfg, self._allow_user_init_cfg)
+        initial_bufs = self.gradb.bin_config["initial_bufs"]
+        latencies = self.gradb.bin_config["latencies"]
+        if copy_arrays:
+            channels = {name: (times.copy(), values.copy())
+                        for name, (times, values) in channels.items()}
+            initial_bufs = initial_bufs.copy()
+            latencies = latencies.copy()
 
-        self._machine_code = np.array( fc.dict2bin(self._seq,
-                                             self._config.grad_board,
-                                             self.gradb.bin_config['initial_bufs'],
-                                             self.gradb.bin_config['latencies'], # TODO: can add extra manipulation here, e.g. add to another array etc
-                                             ), dtype=np.uint32 )
+        return CompilerInputs(
+            channels=channels,
+            grad_board=self._config.grad_board,
+            initial_bufs=initial_bufs,
+            latencies=latencies,
+            rx_cic_factors=cic_factors,
+            rx_sample_times_us=(float(self._rx_ts[0]), float(self._rx_ts[1])),
+            lo_frequencies_mhz=(float(self._lo_freqs[0]), float(self._lo_freqs[1]), float(self._lo_freqs[2])),
+        )
 
+    def compile(self):
+        """Compile the sequence and its initialization to machine code."""
+        prepared = self._prepare_compiler_inputs(copy_arrays=False)
+        self._rx0_cic_factor, self._rx1_cic_factor = prepared.rx_cic_factors
+        self._machine_code = np.array(
+            fc.dict2bin(prepared.channels, prepared.grad_board, prepared.initial_bufs, prepared.latencies),
+            dtype=np.uint32,
+        )
+        self._compiled_seq = prepared.channels
         self._seq_compiled = True
 
     def get_flodict(self, intd=None):
@@ -373,7 +415,7 @@ class Experiment:
             if not self._seq_compiled:
                 self.compile()
 
-            intd = self._seq
+            intd = self._compiled_seq
 
         flodict = {}
 

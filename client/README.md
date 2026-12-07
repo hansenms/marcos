@@ -26,9 +26,22 @@ python -m pip install -e ./client
   Supply the entire program, or supply a startup prefix and an iterable of
   later pieces. Pass the expected I/Q counts so the client can check receive
   completeness. Use `on_rx` to consume raw samples and `cancel` to request Stop.
-- Use `marcos_client.incremental.plan_incremental()` to produce instruction
-  pieces and get conservative estimates of their size and timing. Use the
-  existing whole-program compiler when a valid split cannot be proved.
+- Use `Experiment.prepare_compiler_inputs()` after adding the waveform to
+  obtain the initialized channels, gradient board, initial buffers and
+  latencies. This leaves encoding to the caller and also supplies the CIC
+  factors, effective receive sample times and DDS frequencies.
+- Pass those inputs to `marcos_client.incremental.plan_incremental()` to
+  produce instruction pieces and conservative size and timing bounds. Use
+  the existing whole-program compiler when a valid split cannot be proved.
+
+```python
+from marcos_client.incremental import plan_incremental
+
+prepared = experiment.prepare_compiler_inputs()
+plan = plan_incremental(
+    prepared.channels, prepared.grad_board, prepared.initial_bufs, prepared.latencies,
+)
+```
 
 The `Experiment` example below uses the established whole-upload path. The
 [TXG1 guide](../docs/txg1.md) describes the separate streaming API, compatible
