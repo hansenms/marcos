@@ -216,7 +216,8 @@ class StreamingTestCase(unittest.TestCase):
         (on, led_on), (off, led_off) = [(row[0], row[LEDS]) for row in rows[-2:]]
         self.assertEqual((led_on, led_off, off - on), (0x5A, 0, ticks_of(self.RECOVERY[:2])))
         self.assertEqual({column: rows[-1][column] for column in PARKED}, PARKED)
-        self.assertLess(rows[-3][0], on - 3 * 65_536, 'an output was left for the next run to clear')
+        self.assertLess(rows[-3][0], on - 3 * 65_536, 'an output was left for the next run to clear,'
+                        ' or that run did not fill the instruction memory before it started')
         return rows[:-2]
 
     def assert_program_rows(self, rows, words, *, complete=True):
