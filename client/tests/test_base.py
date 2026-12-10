@@ -11,6 +11,7 @@ import marcos_client.server_comms as sc
 
 import marcos_client.marcompile as mc
 import marcos_client.experiment as exp
+import marcos_client.grad_board as gb
 from marcos_client.marcos_config import MarcosConfig, GradBoard
 
 import pdb
@@ -258,3 +259,74 @@ def compare_expt_dict(source_dict, ref_fname, sock, proc,
         with open(marga_sim_csv, "r") as sim:
             siml = sim.read().splitlines()
         return refl, siml
+
+# ---------------------------------------------------------------------------
+# Helpers for the halt and gradient-park tests in test_marga_model.py
+
+# Columns of the simulator's output trace (marga_model.cpp, struct marga_csv)
+CSV_TICKS = 0
+CSV_FHD = slice(5, 9) # GPA-FHDO DAC outputs: x, y, z, z2
+CSV_OC1 = slice(9, 13) # OCRA1 DAC outputs: x, y, z, z2
+CSV_GATES = slice(21, 24) # tx_gate, rx_gate, trig_out
+CSV_LEDS = 24
+
+FHD_ZERO = 0x8000 # GPA-FHDO DAC code for zero current
+fhd_park_words = list(gb.GPAFHDO._GRAD_ZERO_WORDS)
+oc1_park_words = list(gb.OCRA1._GRAD_ZERO_WORDS)
+
+def close_sim(sock, proc):
+    """Stop the simulator, so that its output trace is complete on disk."""
+    sc.send_packet(sc.construct_packet({}, 0, command=sc.close_server_pkt), sock)
+    sock.close()
+    proc.wait(5)
+
+def read_sim_trace():
+    """The simulator's output trace: one row of integers per output change."""
+    return np.loadtxt(marga_sim_csv, skiprows=1, delimiter=',', comments='#', ndmin=2).astype(np.int64)
+
+def output_states(trace, columns):
+    """Successive distinct values of some trace columns, as a list of (ticks, values)."""
+    states = []
+    for row in trace:
+        values = tuple(int(v) for v in np.atleast_1d(row[columns]))
+        if not states or values != states[-1][1]:
+            states.append((int(row[CSV_TICKS]), values))
+    return states
+
+def fhd_sequence(spi_div, values=(0x1111, 0x2222, 0x3333, 0x4444)):
+    """Machine code of a short GPA-FHDO sequence that sets the four gradient
+    channels to the given DAC codes, one after the other, and finishes.
+
+    Like every compiled GPA-FHDO sequence it leaves the gradient control word
+    (buffer 0) with the board enabled and with the serialiser strobed by MSB
+    as well as LSB writes, and it leaves the last DAC code in the LSB buffer.
+    """
+    initial_bufs = fhd_config['initial_bufs'].copy()
+    initial_bufs[0] = (1 << 9) | (1 << 8) | (spi_div << 2) | 2
+    step = 2 * 24 * (spi_div + 1) + 100 # ticks between updates: about two SPI transfers
+    keys = ('fhdo_vx', 'fhdo_vy', 'fhdo_vz', 'fhdo_vz2')
+    d = {key: (np.array([(k + 1) * step + 1000]), np.array([value])) for k, (key, value) in enumerate(zip(keys, values))}
+    return np.array(mc.dict2bin(d, GradBoard.GPA_FHDO, initial_bufs=initial_bufs,
+                                latencies=fhd_config['latencies']), dtype=np.uint32)
+
+def oc1_sequence(spi_div, values=(100001, 120002, 130003, 140004)):
+    """As fhd_sequence(), for the OCRA1: one simultaneous update of the four channels."""
+    initial_bufs = oc1_config['initial_bufs'].copy()
+    initial_bufs[0] = (1 << 9) | (1 << 8) | (spi_div << 2) | 1
+    keys = ('ocra1_vx', 'ocra1_vy', 'ocra1_vz', 'ocra1_vz2')
+    d = {key: (np.array([1000]), np.array([value])) for key, value in zip(keys, values)}
+    return np.array(mc.dict2bin(d, GradBoard.OCRA1, initial_bufs=initial_bufs,
+                                latencies=oc1_config['latencies']), dtype=np.uint32)
+
+def park_states(before, parked):
+    """Output states while four channels go from 'before' to 'parked' one after the other, in channel order."""
+    return [tuple(parked[:k]) + tuple(before[k:]) for k in range(len(before) + 1)]
+
+def last_change_ticks(states):
+    """For each column of output_states(), the tick of its last change."""
+    ticks = [None] * len(states[0][1])
+    for (_, old), (tick, new) in zip(states[:-1], states[1:]):
+        for k, (a, b) in enumerate(zip(old, new)):
+            if a != b:
+                ticks[k] = tick
+    return ticks

@@ -953,21 +953,72 @@ void hardware::halt(bool discard_pending_rx) {
 	if (discard_pending_rx) discard_rx();
 }
 
+// Gradient control words (output buffer 0, see marga.sv) for parking the
+// gradient DACs with direct writes: one board enabled, the SPI clock divider at
+// its maximum of 63, and bit 9 clear, so that only the LSB write of a gradient
+// word strobes the serialiser. A compiled sequence leaves bit 9 set; the MSB
+// write of a park word would then send that MSB with the LSB of the last word
+// of the sequence, and the LSB write would reach a busy serialiser.
+// The park is not timed, and a board that takes the faster SPI clock of a
+// sequence takes the slowest one: a GPA-FHDO word then keeps the serialiser
+// busy for 26 * 64 + 2 clock cycles, and the four words take about 55 us.
+static const uint32_t gpa_park_ctrl_ocra1 = (1 << 8) | (63 << 2) | 1; // bit 8: OCRA1 reset released
+static const uint32_t gpa_park_ctrl_fhdo = (63 << 2) | 2;
+static const uint32_t gpa_ctrl_keep = ~uint32_t(0); // not a control word: leave the buffer as it is
+
+/// @brief Gradient control word for parking with the client's zero
+/// words, which only say implicitly which board they are for.
+/// @return ``gpa_ctrl_keep`` unless every word is a DAC write in the
+/// format of one of the two boards.
+static uint32_t gpa_park_ctrl(const std::vector<uint32_t> &words) {
+	bool fhdo = !words.empty(), ocra1 = !words.empty();
+	for (uint32_t word: words) {
+		// Bits 31..27 mean nothing to either serialiser. GPA-FHDO: bit 30
+		// selects the ADC; the 24-bit DAC80504 frame writes one of the
+		// DAC registers 8..11. OCRA1: the 24-bit AD5781 frame writes the
+		// DAC register, 1. Bits 26..24: channel and broadcast.
+		fhdo = fhdo && (word & 0xf8fc0000) == 0x00080000;
+		ocra1 = ocra1 && (word & 0xf8f00000) == 0x00100000;
+	}
+	if (fhdo) return gpa_park_ctrl_fhdo;
+	if (ocra1) return gpa_park_ctrl_ocra1;
+	return gpa_ctrl_keep;
+}
+
+bool hardware::wait_gpa_idle() {
+	// A status read that follows a write directly can come before the
+	// busy flag of the transfer the write started (in the simulator it
+	// does). Give the flag time to show up, then wait for it to go.
+	for (unsigned k = 0; k < _gpa_busy_tries_limit; ++k) {
+		if (rd32(_status) & MAR_STATUS_GPA_MASK) break;
+	}
+	for (unsigned k = 0; k < _gpa_idle_tries_limit; ++k) {
+		if ((rd32(_status) & MAR_STATUS_GPA_MASK) == 0) return true;
+	}
+	return false;
+}
+
+unsigned hardware::park_gradients(const uint32_t *words, size_t count, uint32_t grad_ctrl) {
+	// The stopped program may have left a gradient word in transfer.
+	unsigned timeouts = wait_gpa_idle() ? 0 : 1;
+	if (grad_ctrl != gpa_ctrl_keep) wr32(_direct, grad_ctrl & 0xffff); // buffer 0
+	for (size_t i = 0; i < count; ++i) {
+		if (!write_gpa_word_direct(words[i])) ++timeouts;
+	}
+	// Leave the gradient interface switched off, as the client's
+	// init_hw() does, unless a transfer may still be under way.
+	if (grad_ctrl != gpa_ctrl_keep && !timeouts) wr32(_direct, 0x0000); // buffer 0
+	return timeouts;
+}
+
 void hardware::park_tx_stream(server_action &sa) {
 	if (!fpga_idle()) {
 		sa.add_error("TX streaming did not reach idle for gradient park");
 		return;
 	}
 	for (unsigned buffer : {5, 6, 7, 8, 15, 16}) wr32(_direct, buffer << 24);
-	// Enable GPA-FHDO at divider 4 and strobe on the LSB write only.
-	wr32(_direct, 0x12);
-	(void)rd32(_ctrl);
-	for (const auto word : tx_stream_ingress::park_words) {
-		if (!write_gpa_word_direct(word)) {
-			sa.add_error("TX streaming gradient serializer did not confirm idle during software park");
-			break;
-		}
-	}
+	if (park_gradients(tx_stream_ingress::park_words.data(), tx_stream_ingress::park_words.size(), gpa_park_ctrl_fhdo))
+		sa.add_error("TX streaming gradient serializer did not confirm idle during software park");
 }
 
 void hardware::halt_and_reset(server_action *sa) {
@@ -993,15 +1044,12 @@ void hardware::halt_and_reset(server_action *sa) {
 	// must be registered ahead of time by the client via the
 	// set_gpa_zero_words RPC.
 	if (!_gpa_zero_words.empty()) {
-		unsigned timeouts = 0;
-		for (uint32_t word : _gpa_zero_words) {
-			if (!write_gpa_word_direct(word)) ++timeouts;
-		}
+		unsigned timeouts = park_gradients(_gpa_zero_words.data(), _gpa_zero_words.size(), gpa_park_ctrl(_gpa_zero_words));
 		if (timeouts) {
 			char msg[240];
 			snprintf(msg, sizeof(msg),
-			         "halt_and_reset: GPA serialiser stayed busy after %u of %zu"
-			         " zero-word writes (%u polls per write); the gradient DAC"
+			         "halt_and_reset: GPA serialiser stayed busy %u times while"
+			         " writing %zu zero words (%u polls per wait); the gradient DAC"
 			         " may not have been parked at zero.",
 			         timeouts, _gpa_zero_words.size(), _gpa_idle_tries_limit);
 			fprintf(stderr, "%s\n", msg);
@@ -1032,14 +1080,17 @@ bool hardware::write_gpa_word_direct(uint32_t word) {
 	// what strobes the gradient SPI serialiser (see OCRA1.init_hw in
 	// marcos_client/grad_board.py). Reversing the order would either
 	// double-clock the serialiser or send a half-formed frame.
+	//
+	// The MSB write strobes the serialiser as well if the gradient
+	// control word says so (bit 9; park_gradients() clears it when it
+	// knows the board). Wait after either write, so that the next write
+	// never reaches a busy serialiser: that one would be dropped, set
+	// the error latch and disturb the SPI clock of the word in transfer.
 	unsigned grad_msb_buf = 2, grad_lsb_buf = 1;
 	wr32(_direct, (grad_msb_buf << 24) | ((word >> 16) & 0xffff));
+	if (!wait_gpa_idle()) return false;
 	wr32(_direct, (grad_lsb_buf << 24) | (word & 0xffff));
-
-	for (unsigned k = 0; k < _gpa_idle_tries_limit; ++k) {
-		if ((rd32(_status) & MAR_STATUS_GPA_MASK) == 0) return true;
-	}
-	return false;
+	return wait_gpa_idle();
 }
 
 unsigned hardware::read_rx(std::vector<uint32_t> &rx0_i, std::vector<uint32_t> &rx0_q,

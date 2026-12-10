@@ -90,6 +90,23 @@ private:
 	const bool _tx_stream_enabled;
 	void park_tx_stream(server_action &sa);
 
+	/// @brief Wait for a gradient serialiser transfer that a
+	/// preceding bus write may have started, and for it to finish.
+	///
+	/// @return true once both serialisers are idle, false if one
+	/// stayed busy for ``_gpa_idle_tries_limit`` polls.
+	bool wait_gpa_idle();
+
+	/// @brief Park the gradient DACs with direct writes; the FSM
+	/// must be idle. Waits for the serialiser to finish what it is
+	/// sending, writes @p grad_ctrl to the gradient control buffer
+	/// unless it is ``gpa_ctrl_keep``, sends the @p count @p words
+	/// in order with write_gpa_word_direct(), and then clears the
+	/// gradient control buffer if it wrote it.
+	///
+	/// @return the number of serialiser waits that timed out.
+	unsigned park_gradients(const uint32_t *words, size_t count, uint32_t grad_ctrl);
+
 	/// @brief Pre-computed 32-bit direct-write words that drive
 	/// every gradient DAC channel to its zero-current code. The
 	/// client must register these via the set_gpa_zero_words RPC
@@ -116,21 +133,35 @@ private:
 	/// @brief Issue a single 32-bit gradient-serialiser word as a
 	/// direct write, bypassing marga timing. Writes the MSB half
 	/// to buffer 2 (GRAD_MSB) first, then the LSB half to buffer
-	/// 1 (GRAD_LSB); the LSB write is what strobes the SPI
+	/// 1 (GRAD_LSB); the LSB write always strobes the SPI
 	/// serialiser (see marcos_client/grad_board.py OCRA1.init_hw)
-	/// so the ordering is load-bearing. After the LSB write,
-	/// polls MAR_STATUS_GPA_MASK up to _gpa_idle_tries_limit
-	/// times waiting for the serialiser to drop busy.
+	/// so the ordering is load-bearing. The MSB write strobes it
+	/// too while bit 9 of the gradient control buffer is set, as
+	/// every compiled sequence leaves it. After each of the two
+	/// writes, waits with wait_gpa_idle() for the serialiser to
+	/// finish, so that no write reaches a busy serialiser.
 	///
 	/// @return true if the serialiser went idle within the poll
-	/// limit, false on timeout (the caller is responsible for
-	/// reporting the failure).
+	/// limit both times, false on timeout (the caller is
+	/// responsible for reporting the failure). After a timeout on
+	/// the MSB write the LSB is not written.
 	bool write_gpa_word_direct(uint32_t word);
 
 	// Config variables
 	unsigned _read_tries_limit = 1000; // retry attempts for each data sample
 	unsigned _halt_tries_limit = 1000000; // read retry attemps for HALT state at the end of the sequence
-	unsigned _gpa_idle_tries_limit = 1000; // how long to wait for GPA interfaces to become idle at the end of a sequence
+	// Status reads to wait for a gradient serialiser to show busy after a
+	// bus write that may strobe it. The strobe takes 7 clock cycles from
+	// the write to raise the GPA-FHDO busy flag (9 for the OCRA1) and the
+	// flag 2 more to reach the status register, while one read can take
+	// as little as 2 (4 in the simulator): 6 reads would do.
+	unsigned _gpa_busy_tries_limit = 12;
+	// Status reads to wait for the gradient serialisers to become idle.
+	// The longest transfer, a 32-bit GPA-FHDO ADC word at the slowest SPI
+	// clock, keeps busy up for 34 * 64 + 2 = 2178 clock cycles; 2048 reads
+	// take at least 4096 cycles on any bus (268 us at the 131 ns per read
+	// of the board).
+	unsigned _gpa_idle_tries_limit = 2048;
 	unsigned _min_rx_reads_per_loop = 16;
 	unsigned _max_rx_reads_per_loop = 1024;
 

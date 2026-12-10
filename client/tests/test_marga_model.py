@@ -631,5 +631,136 @@ class ModelTest(unittest.TestCase):
             refl, siml = compare_expt_dict(d, "test_lo_change_expt", self.s, self.p, run_fn=change_lo, **expt_args)
         self.assertEqual(refl, siml)
 
+    ## Gradient park (halt_and_reset)
+
+    def _regstatus(self):
+        """[exec, status, status_latch, buf_err, buf_full, buf_empty, rx_locs]; reading clears the latches."""
+        return sc.command({'regstatus': 0}, self.s)[0].data['regstatus']
+
+    def _halt_and_reset(self):
+        """halt_and_reset, then the registers. Returns (halted, status messages, registers)."""
+        reply, status = sc.command({'halt_and_reset': 0}, self.s)
+        return reply.data['halt_and_reset'], status, self._regstatus()
+
+    def _park_after_fhd_sequence(self, spi_div, lsb_strobe_only=False, words=fhd_park_words):
+        """Leave the four GPA-FHDO channels away from zero with a compiled
+        sequence, then park them through halt_and_reset. Returns what
+        _halt_and_reset() returns, and the successive GPA-FHDO DAC outputs
+        from the simulator's output trace."""
+        sc.command({'run_seq': fhd_sequence(spi_div).tobytes()}, self.s)
+        if lsb_strobe_only:
+            # the state in which grad_board.py makes its own direct DAC writes
+            sc.command({'direct': (spi_div << 2) | 2}, self.s)
+        sc.command({'set_gpa_zero_words': words}, self.s)
+        self._regstatus()
+        halted, status, regs = self._halt_and_reset()
+        close_sim(self.s, self.p)
+        return halted, status, regs, output_states(read_sim_trace(), CSV_FHD)
+
+    def _check_fhd_park(self, spi_div, lsb_strobe_only=False):
+        """After halt_and_reset the gradient error latch is clear, and the
+        output trace shows exactly the four park words, each serialised
+        completely (the DAC model ignores an incomplete word), in channel
+        order, and no other word."""
+        halted, status, regs, states = self._park_after_fhd_sequence(spi_div, lsb_strobe_only)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(regs[0] >> 24, mc.STATE_IDLE)
+        with self.subTest("error latch"):
+            self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        with self.subTest("output trace"):
+            zero, values = (FHD_ZERO,) * 4, (0x1111, 0x2222, 0x3333, 0x4444)
+            self.assertEqual([s for _, s in states], park_states(zero, values) + park_states(values, zero)[1:])
+
+    def test_park_fhd_div4(self):
+        """Park after a GPA-FHDO sequence (serialiser strobed by MSB and LSB writes), SPI divider 4"""
+        self._check_fhd_park(4)
+
+    def test_park_fhd_div10(self):
+        """Park after a GPA-FHDO sequence (serialiser strobed by MSB and LSB writes), SPI divider 10"""
+        self._check_fhd_park(10)
+
+    def test_park_fhd_div32(self):
+        """Park after a GPA-FHDO sequence (serialiser strobed by MSB and LSB writes), SPI divider 32"""
+        self._check_fhd_park(32)
+
+    def test_park_fhd_lsb_strobe_div4(self):
+        """Park with the GPA-FHDO serialiser strobed by LSB writes only, SPI divider 4"""
+        self._check_fhd_park(4, lsb_strobe_only=True)
+
+    def test_park_fhd_lsb_strobe_div10(self):
+        """Park with the GPA-FHDO serialiser strobed by LSB writes only, SPI divider 10"""
+        self._check_fhd_park(10, lsb_strobe_only=True)
+
+    def test_park_fhd_lsb_strobe_div32(self):
+        """Park with the GPA-FHDO serialiser strobed by LSB writes only, SPI divider 32"""
+        self._check_fhd_park(32, lsb_strobe_only=True)
+
+    def _check_fhd_park_unknown_words(self, spi_div):
+        """Park words that the server does not recognise (a bit set that no
+        serialiser defines) are written with the gradient control word left
+        as it is: at the sequence's SPI divider, and with the MSB write
+        strobing the serialiser as well. No word may collide with another,
+        and every channel must end at its park code, in channel order."""
+        words = [w | (1 << 31) for w in fhd_park_words]
+        halted, status, regs, states = self._park_after_fhd_sequence(spi_div, words=words)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        with self.subTest("error latch"):
+            self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        with self.subTest("output trace"):
+            self.assertEqual(states[-1][1], (FHD_ZERO,) * 4)
+            ticks = last_change_ticks(states)
+            self.assertEqual(ticks, sorted(set(ticks)))
+
+    def test_park_fhd_unknown_words_div4(self):
+        """Park with unrecognised park words at the sequence's SPI divider, 4"""
+        self._check_fhd_park_unknown_words(4)
+
+    def test_park_fhd_unknown_words_div10(self):
+        """Park with unrecognised park words at the sequence's SPI divider, 10"""
+        self._check_fhd_park_unknown_words(10)
+
+    def test_park_fhd_unknown_words_div32(self):
+        """Park with unrecognised park words at the sequence's SPI divider, 32"""
+        self._check_fhd_park_unknown_words(32)
+
+    def test_park_after_delayed_gradient_word(self):
+        """halt_and_reset right after a program whose last gradient word was
+        still waiting out its output-buffer delay when the FSM stopped. The
+        buffers read as empty before such a word reaches the serialiser; the
+        park must let it pass first, and not collide with it."""
+        grad_ctrl = (1 << 9) | (1 << 8) | (10 << 2) | 2
+        program = np.array([mc.instb(mc.GRAD_CTRL, 0, grad_ctrl),
+                            mc.instb(mc.GRAD_MSB, 126, 0x0009),
+                            mc.instb(mc.GRAD_LSB, 125, 0x5555), # both leave their buffers in the same cycle
+                            mc.insta(mc.IFINISH, 0)], dtype=np.uint32)
+        sc.command({'set_gpa_zero_words': fhd_park_words}, self.s)
+        sc.command({'mar_mem': program.tobytes()}, self.s)
+        self._regstatus()
+        sc.command({'ctrl': 1}, self.s)
+        halted, status, regs = self._halt_and_reset()
+        close_sim(self.s, self.p)
+        states = output_states(read_sim_trace(), CSV_FHD)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        zero = (FHD_ZERO,) * 4
+        self.assertEqual([s for _, s in states], [zero, (FHD_ZERO, 0x5555, FHD_ZERO, FHD_ZERO), zero])
+
+    def test_park_oc1(self):
+        """Park after an OCRA1 sequence: no OCRA1 error or lost-data flag, all four outputs at zero"""
+        sc.command({'run_seq': oc1_sequence(10).tobytes()}, self.s)
+        sc.command({'set_gpa_zero_words': oc1_park_words}, self.s)
+        self._regstatus()
+        halted, status, regs = self._halt_and_reset()
+        close_sim(self.s, self.p)
+        states = output_states(read_sim_trace(), CSV_OC1)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        # the OCRA1 updates its four DACs together
+        self.assertEqual([s for _, s in states], [(0,) * 4, (100001, 120002, 130003, 140004), (0,) * 4])
+
 if __name__ == "__main__":
     unittest.main()
