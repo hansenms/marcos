@@ -1219,6 +1219,47 @@ class ReceiveFlushTests(StreamingTestCase):
                 self.assertEqual({value >> 16 for value in all_samples(chunks)['rx1_q']}, {0x4321})
                 self.assertEqual(sim.close(), 0)
 
+    # --- Credit updates ----------------------------------------------------------------------
+
+    SMALL_RING_SIM = CompleteProgramTests.SMALL_RING_SIM
+
+    @unittest.skipUnless(SMALL_RING_SIM.exists(), f'{SMALL_RING_SIM} is not built')
+    def test_flushed_chunks_between_credit_updates(self):
+        # On TXS2 one thread of the server sends the Rx chunks and the credit updates. The
+        # program of CompleteProgramTests.test_program_of_more_than_two_staging_rings, 2.3
+        # times around the small staging ring, here with receiver 0 on from its first block
+        # to its last at 4000 clock cycles per pair: 2099 pairs, fewer than one full chunk.
+        # With an interval of 1 ms they leave by time, 31 or 32 at once, while credit goes
+        # out as the FPGA empties the ring, and the run completes with every pair.
+        rate, interval = 4000, 1
+        slow, fast = [190] * 32_766, [28] * 60_000
+        blocks = [word for block, ticks in enumerate(slow) for word in (leds(block % 255 + 1), wait(ticks))]
+        blocks += [word for block, ticks in enumerate(fast) for word in (leds(block % 255 + 1), wait(ticks), 0, 0)]
+        program = [*receivers((rate, rate)), output(16, RX_RELEASED | 0x100), *blocks, output(16, RX_RELEASED),
+                   leds(0), FINISH]
+        startup, piece = 66_000, 5_000
+        tail = [pack(program[at:at + piece]) for at in range(startup, len(program), piece)]
+        pairs = (1 + ticks_of(blocks)) // rate
+        per_chunk = interval * CYCLES_PER_MS // rate + 1
+        self.assertGreaterEqual(ticks_of(program[:65_531]), 6_250_000)
+        self.assertLess(pairs, 4096)
+        with simulator(TX_STREAMING, RX_FLUSH, str(interval), binary=self.SMALL_RING_SIM) as sim:
+            chunks = []
+            result = self.stream(sim, program[:startup], ring=True, tail=iter(tail), capacity_words=len(program),
+                                 expected_pairs=(pairs, 0), on_rx=lambda index, samples: chunks.append(samples))
+            self.assert_quiet(result)
+            credits = int(re.search(r'credit updates sent: (\d+)', ' '.join(result.status['infos']))[1])
+            self.assertGreaterEqual(credits, (len(program) - 131_072) // 16_384)
+            sizes = pairs_by_chunk(chunks)
+            self.assertEqual(sum(sizes), pairs)
+            for size in sizes[:-1]:
+                self.assertIn(size, (per_chunk, per_chunk + 1), sizes)
+            self.assertGreaterEqual(len(sizes), pairs // (per_chunk + 1))
+            # All by time, but for what the server found after the FPGA had stopped.
+            self.assertIn(self.flush_info(result), ((interval, len(sizes)), (interval, len(sizes) - 1)))
+            self.assert_idle(sim)
+            self.assertEqual(sim.close(), 0)
+
     # --- Dense receive data ------------------------------------------------------------------
 
     def test_dense_receive_data_still_fills_its_chunks(self):
