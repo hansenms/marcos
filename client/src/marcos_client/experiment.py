@@ -488,7 +488,7 @@ class Experiment:
         rxd_iq = {}
         # (1 << 24) just for the int->float conversion to be reasonable - exact value doesn't matter for now
         rx0_norm_factor = self._rx0_cic_factor / (1 << 24)
-        rx1_norm_factor = self._rx0_cic_factor / (1 << 24)
+        rx1_norm_factor = self._rx1_cic_factor / (1 << 24)
 
         try:
             rxd_iq['rx0'] = rx0_norm_factor * ( np.array(rxd['rx0_i']).astype(np.int32).astype(float) + \

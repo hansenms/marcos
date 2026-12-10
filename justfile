@@ -111,7 +111,7 @@ test-client-offline *args:
     set -euo pipefail
 
     cd client/tests
-    python -m unittest test_range_checks {{args}}
+    python -m unittest test_range_checks test_experiment_offline {{args}}
 
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
