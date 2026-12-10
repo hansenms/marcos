@@ -100,7 +100,7 @@ test-marga-sim *args: build-marga-sim
     set -euo pipefail
 
     cd client/tests
-    python -m unittest test_marga_model {{args}}
+    python -m unittest test_marga_model test_marga_sim {{args}}
 
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
