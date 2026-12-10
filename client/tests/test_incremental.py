@@ -8,7 +8,9 @@ import warnings
 import numpy as np
 
 from marcos_client import marcompile
+from marcos_client.experiment import Experiment
 from marcos_client.incremental import FINISH, IncrementalUnavailable, plan_incremental
+from marcos_client.marcos_config import MarcosConfig
 
 
 GRADE = marcompile.GradBoard.GPA_FHDO
@@ -134,6 +136,134 @@ class IncrementalCompileTest(unittest.TestCase):
             self.assertTrue(next(pieces))
             with self.assertRaises(marcompile.MarRemovedInstructionWarning):
                 next(pieces)
+
+
+class IncrementalRangeTest(unittest.TestCase):
+    """TX and gradient values that the DACs cannot take must not reach the incremental encoder."""
+
+    def setUp(self):
+        self.initial = np.zeros(marcompile.MARGA_BUFS, dtype=np.uint16)
+        self.initial[0] = 0x312
+        self.latencies = np.zeros(marcompile.MARGA_BUFS, dtype=np.int32)
+
+    def test_float_values_are_checked_on_the_way_to_the_planner(self):
+        # The only way from full-scale units to the planner's integer channels is
+        # Experiment.add_flodict(), which refuses what does not fit.
+        experiment = Experiment(config=MarcosConfig(ip_address='localhost', grad_board=GRADE),
+                                prev_socket=object(), auto_leds=False)
+        times = 1000.0 + 500.0 * np.arange(8)
+        for key, bad in (('grad_vx', 1.2), ('grad_vz2', -1.0001), ('tx0', 1.2 + 0j), ('tx0', 1.2j),
+                         ('tx1_q', -1.2), ('tx1_i', float('nan'))):
+            with self.subTest(key=key, bad=bad):
+                values = np.full(8, 0.5 * bad / abs(bad) if bad == bad else 0.5)
+                values[5] = bad
+                with self.assertRaisesRegex(ValueError, 'at index 5'):
+                    experiment.add_flodict({key: (times, values)})
+        self.assertEqual(experiment.prepare_compiler_inputs().channels.keys() & {
+            'fhdo_vx', 'fhdo_vz2', 'tx0_i', 'tx0_q', 'tx1_i', 'tx1_q'}, set())
+
+        # Full scale itself is encoded, in pieces exactly as by the whole-program compiler.
+        experiment.add_flodict({
+            'grad_vx': (times, np.array([1, -1, 0.5, -0.5, 1, -1, 1, 0.])),
+            'grad_vz2': (times + 250, np.array([-1, 1, -1, 1, -1, 1, -1, 0.])),
+            'tx0': (times + 3, np.array([1 + 1j, -1 - 1j, 1 - 1j, -1 + 1j, 1j, -1j, 1, 0])),
+        })
+        prepared = experiment.prepare_compiler_inputs()
+        plan = plan_incremental(prepared.channels, prepared.grad_board, prepared.initial_bufs,
+                                prepared.latencies, target_piece_updates=8)
+        self.assertGreater(plan.piece_count, 1)
+        experiment.compile()
+        self.assertEqual(b''.join(plan.iter_bytes()), experiment._machine_code.astype('<u4').tobytes())
+
+    def test_integer_values_that_are_not_dac_codes_are_refused(self):
+        cases = (
+            ('tx0_i', 0x18000),        # col2buf() would keep 0x8000, negative full scale
+            ('tx0_q', 0x10000),        # ... and 0 here
+            ('tx1_i', 0x8000),         # -32768: below the code of -1.0
+            ('tx1_q', -32768),
+            ('fhdo_vx', 0x91999),      # what +1.2 used to encode to: a write of 0x1999 to channel y
+            ('fhdo_vx', 0x10000),      # a carry out of the DAC code, into the address of channel y
+            ('fhdo_vy', 0xa8000),      # the address of channel z: col2buf() would write to channel z2
+            ('fhdo_vz', 0x40008000),   # bit 30 selects the ADC
+            ('fhdo_vz', 0x020a8000),   # the upper channel bits of channel y
+            ('fhdo_vz2', -1),
+        )
+        ticks = np.array([1000, 2000, 3000, 4000], dtype=np.int64)
+        for name, bad in cases:
+            for dtype in (np.int64, np.uint64) if bad >= 0 else (np.int64,):
+                with self.subTest(name=name, bad=hex(bad), dtype=dtype.__name__):
+                    channels = {name: (ticks, np.array([0x7000, 0x7001, bad, 0x7002], dtype=dtype))}
+                    with self.assertRaisesRegex(ValueError, f'^{name}: integer value {bad} .* at index 2 ') as refusal:
+                        plan_incremental(channels, GRADE, self.initial, self.latencies, target_piece_updates=1)
+                    # Not "use the whole-program compiler instead": that one would encode the value.
+                    self.assertNotIsInstance(refusal.exception, IncrementalUnavailable)
+                    self.assertIn('1 of 4 values', str(refusal.exception))
+                    # The encoder with a compiler state, as an online block encoder would call it.
+                    state = marcompile._CompilerState(self.initial)
+                    with self.assertRaisesRegex(ValueError, f'^{name}: integer value {bad} '):
+                        marcompile._dict2bin(channels, GRADE, self.initial, self.latencies, state=state, final=True)
+
+    def test_narrow_and_unsigned_arrays_cannot_hide_a_bad_value(self):
+        # The check must not compute in the type of the array, where its own constants would wrap.
+        ticks = np.array([1000, 2000], dtype=np.int64)
+        for name, dtype, bad in (('tx0_i', np.uint16, 0x8000), ('tx0_i', np.int16, -32768),
+                                 ('tx0_i', np.uint64, 2**64 - 5), ('tx0_i', np.int32, -40000),
+                                 ('fhdo_vx', np.int8, -1), ('fhdo_vy', np.uint32, 0xffffffff),
+                                 ('fhdo_vz', np.uint64, 2**63), ('fhdo_vz2', np.int16, -32768)):
+            with self.subTest(name=name, dtype=dtype.__name__):
+                channels = {name: (ticks, np.array([1, bad], dtype=dtype))}
+                with self.assertRaisesRegex(ValueError, f'^{name}: integer value {bad} .* at index 1 '):
+                    plan_incremental(channels, GRADE, self.initial, self.latencies, target_piece_updates=1)
+        # (col2buf() itself cannot pack a gradient value from an array narrower than 32 bits)
+        for name, dtype in (('tx0_i', np.uint8), ('tx0_i', np.int8), ('fhdo_vx', np.uint32), ('fhdo_vx', np.int32)):
+            with self.subTest(name=name, dtype=dtype.__name__):
+                channels = {name: (ticks, np.array([1, 127], dtype=dtype))}
+                expected = np.asarray(marcompile.dict2bin(channels, GRADE, self.initial, self.latencies), dtype='<u4')
+                plan = plan_incremental(channels, GRADE, self.initial, self.latencies, target_piece_updates=1)
+                self.assertEqual(b''.join(plan.iter_bytes()), expected.tobytes())
+
+    def test_every_form_of_a_valid_code_is_encoded_as_before(self):
+        channels = {
+            # unsigned 16-bit patterns, as Experiment.flo2int() returns them, and signed codes
+            'tx0_i': channel((100, 600, 1100, 1600), (0x7fff, 0x8001, 0xffff, 0)),
+            'tx0_q': (np.array([110, 610, 1110], dtype=np.int64), np.array([-32767, 32767, -1], dtype=np.int16)),
+            # bare DAC codes
+            'fhdo_vx': channel((2000, 4000, 6000), (0xffff, 0, 0x8000)),
+            # as GPAFHDO.float2bin() returns them for channels 1 and 3
+            'fhdo_vy': channel((2500, 4500), (0x0209ffff, 0x02090000)),
+            'fhdo_vz2': channel((3000, 5000), (0x060b0000, 0x060bffff)),
+            # as the park words: channel address without the upper channel bits
+            'fhdo_vz': channel((3500, 5500), (0x000a1234, 0x000a8000)),
+            # other channels are not DAC codes and are not checked
+            'lo0_freq': channel((7000, 8000), (0x7fffffff, 0x1234567)),
+            'rx_gate': channel((7500, 8500), (1, 0)),
+        }
+        expected = np.asarray(marcompile.dict2bin(channels, GRADE, self.initial, self.latencies), dtype='<u4')
+        plan = plan_incremental(channels, GRADE, self.initial, self.latencies, target_piece_updates=3)
+        self.assertGreater(plan.piece_count, 1)
+        self.assertEqual(b''.join(plan.iter_bytes()), expected.tobytes())
+
+    def test_ocra1_codes_are_checked_by_the_encoder_with_a_compiler_state(self):
+        # plan_incremental() takes GPA-FHDO only; the encoder underneath takes both boards.
+        board = marcompile.GradBoard.OCRA1
+        ticks = np.array([1000, 3000], dtype=np.int64)
+        for bad in (0x40000, 0x20000, -1):
+            with self.subTest(bad=hex(bad)):
+                channels = {'ocra1_vy': (ticks, np.array([5, bad], dtype=np.int64))}
+                state = marcompile._CompilerState(self.initial)
+                with self.assertRaisesRegex(ValueError, f'^ocra1_vy: integer value {bad} .* at index 1 '):
+                    marcompile._dict2bin(channels, board, self.initial, self.latencies, state=state, final=True)
+        channels = {'ocra1_vy': (ticks, np.array([0x1ffff, 0x20001], dtype=np.int64))}  # +131071, -131071
+        expected = marcompile.dict2bin(channels, board, self.initial, self.latencies)
+        state = marcompile._CompilerState(self.initial)
+        self.assertEqual(marcompile._dict2bin(channels, board, self.initial, self.latencies, state=state, final=True),
+                         expected)
+
+    def test_values_that_are_not_integers_are_refused_by_the_encoder_with_a_compiler_state(self):
+        channels = {'tx0_i': (np.array([1000, 3000], dtype=np.int64), np.array([0.5, 0.25]))}
+        state = marcompile._CompilerState(self.initial)
+        with self.assertRaisesRegex(ValueError, 'tx0_i: values must be integer DAC codes, not float64'):
+            marcompile._dict2bin(channels, GRADE, self.initial, self.latencies, state=state, final=True)
 
 
 if __name__ == '__main__':

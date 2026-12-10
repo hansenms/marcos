@@ -170,12 +170,70 @@ def dict2bin(sd, grad_board, initial_bufs=np.zeros(MARGA_BUFS, dtype=np.uint16),
     return _dict2bin(sd, grad_board, initial_bufs, latencies)
 
 
+def check_dict_codes(name, values, grad_board):
+    """Refuse integer TX and gradient values that are not a DAC code of their channel.
+
+    name: a TX or gradient key of the sequence dictionary of dict2bin()
+    (other keys are not checked); values: its integer values.
+
+    col2buf() does not look at the size of what it packs. It keeps the low
+    16 bits of a TX value, and it ORs a gradient value into the serial word,
+    so that bits above the DAC code change the address: the value goes to
+    another channel or to another register of the DAC. The float
+    conversions rule this out with grad_board.check_dac_codes(); this is
+    the same rule for values that are integers already:
+
+    - TX: a 16-bit 2's complement code from -32767 to 32767, as a signed
+      number or as its unsigned 16-bit pattern (so 0x8000 is not allowed);
+    - GPA-FHDO: a DAC code from 0 to 0xffff, alone or together with address
+      bits of its own channel, as GPAFHDO.float2bin() returns it;
+    - OCRA1: an 18-bit 2's complement pattern from 0 to 0x3ffff, as
+      OCRA1.float2bin() returns it (so 0x20000, -131072, is not allowed).
+
+    Raises ValueError, naming the first offending element. Nothing is
+    clipped. The incremental encoder (incremental.plan_incremental() and
+    _dict2bin() with a compiler state) calls this; the whole-program
+    dict2bin() does not.
+    """
+    col_idx = _DICT_COLUMNS.index(name)
+    values = np.asarray(values)
+    if not 1 <= col_idx <= 12 or values.size == 0:
+        return
+    if values.dtype.kind not in 'iu':
+        raise ValueError("{:s}: values must be integer DAC codes, not {!s}".format(name, values.dtype))
+
+    # only comparisons until the values are known to be small: a comparison is exact for every integer type,
+    # arithmetic is done in the type of the array
+    if col_idx <= 4: # TX
+        bad = (values < -32767) | (values > 0xffff) | (values == 0x8000)
+        what = "a 16-bit TX code (-32767 to 32767, or the same as an unsigned 16-bit pattern)"
+    elif grad_board == GradBoard.GPA_FHDO and col_idx <= 8:
+        channel = col_idx - 5
+        allowed = 0xffff | 0x80000 | (channel << 16) | (channel << 25) # the DAC code and the bits col2buf() sets itself
+        bad = (values < 0) | (values > allowed)
+        bad |= (np.where(bad, 0, values).astype(np.int64) | allowed) != allowed
+        what = "a GPA-FHDO DAC code for channel {:d} (0 to 0xffff, alone or with the address bits of that channel)".format(channel)
+    elif grad_board == GradBoard.OCRA1 and col_idx >= 9:
+        bad = (values < 0) | (values > 0x3ffff) | (values == 0x20000)
+        what = "an 18-bit OCRA1 DAC code (0 to 0x3ffff, the 2's complement pattern of -131071 to 131071)"
+    else:
+        return # a key for the other gradient board: col2buf() refuses it
+
+    if bad.any():
+        k = int(np.flatnonzero(bad)[0])
+        value = int(values.flat[k])
+        raise ValueError("{:s}: integer value {:d} ({:#x}) at index {:d} is not {:s}; {:d} of {:d} values in this array are not allowed".format(
+            name, value, value, k, what, int(np.count_nonzero(bad)), values.size))
+
+
 def _dict2bin(sd, grad_board, initial_bufs, latencies, *, state=None, final=True):
     changelist = []
     changelist_grad = []
 
     for k, vals in sd.items(): # iterate over dictionary keys
         col_idx = _DICT_COLUMNS.index(k)
+        if state is not None:
+            check_dict_codes(k, vals[1], grad_board)
         changelist_grad_local = []
         buf_idces, values, masks = col2buf(col_idx, vals[1], grad_board) # single element or array of values
         t_corr = vals[0] - latencies[buf_idces[0]]

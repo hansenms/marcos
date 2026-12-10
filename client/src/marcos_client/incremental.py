@@ -141,6 +141,12 @@ def plan_incremental(
     safe cut cannot be established, use the whole-program compiler. Gradient
     timing and excessive redundant writes raise the corresponding compiler
     warning as an exception during iteration.
+
+    A TX or gradient value that is not a DAC code of its channel raises a
+    plain ``ValueError`` here, before any piece exists (see
+    ``marcompile.check_dict_codes``). That is not ``IncrementalUnavailable``:
+    the whole-program compiler would encode such a value as a different
+    output, so do not fall back to it.
     """
     if grad_board != marcompile.GradBoard.GPA_FHDO:
         raise IncrementalUnavailable('This incremental compiler supports GPA-FHDO timing.')
@@ -160,6 +166,7 @@ def plan_incremental(
                 or ticks.ndim != 1 or ticks.shape != values.shape
                 or ticks.dtype.kind not in 'iu' or values.dtype.kind not in 'iu'):
             raise IncrementalUnavailable(f'Unsupported normalized channel {name!r}.')
+        marcompile.check_dict_codes(name, values, grad_board)
         if ticks.size:
             try:
                 buffers, _, _ = marcompile.col2buf(columns.index(name), values[:1], grad_board)

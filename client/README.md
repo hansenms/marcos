@@ -91,4 +91,6 @@ part separately. `Experiment.add_flodict()` and the gradient boards'
 for infinity; the message names the channel, the value, its index and its time.
 Values are never clipped, so scale a waveform before adding it. Integer DAC
 codes given directly, through `Experiment.add_intdict()` or a CSV file, are not
-checked.
+checked by the whole-program compiler. The incremental compiler checks them:
+`plan_incremental()` raises `ValueError` for a TX or gradient value that is not
+a DAC code of its channel (`marcompile.check_dict_codes()`).
