@@ -578,7 +578,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			// flush interval, when its first pair has waited that long. Nothing
 			// here waits: without a free chunk, or with the lock held by the
 			// sender thread, the pairs stay where they are and the next pass
-			// tries again. While no pair is waiting this costs two comparisons.
+			// tries again. While no pair is waiting this is a few comparisons
+			// of local values: no clock read, no lock, no system call.
 			const size_t rx_waiting = rx_streaming ? active_chunk->largest_vector_size() : 0;
 			bool rx_flush_due = false;
 			if (rx_flush_ns && rx_waiting && rx_waiting < chunk_threshold) {
