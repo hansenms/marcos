@@ -939,6 +939,36 @@ class ReceiveTests(StreamingTestCase):
                 self.assertEqual(len(rows), behind + 1)
                 self.assert_parked(rows, behind, channels=())
 
+    # Known defect of the simulator build, not of TX streaming; upstream main has it too.
+    # hardware::discard_rx() reads the fill register of the receive FIFOs right after it has
+    # taken the last pair. In marga_sim the register still counts that pair, discard_rx() takes
+    # one pair more than the FIFO holds, and the fill count of marfifo.sv wraps to 16,383. The
+    # next run then starts on a FIFO that reads as full: it returns 16,383 stale pairs and
+    # "RX FIFO/s full during sequence". read_rx() has a settle read for this (VERILATOR_BUILD),
+    # discard_rx() has none; with one added there this test passes. On the board a register
+    # read takes about 16 clock cycles and the register lags by about 4, so the defect is not
+    # expected there (not tested). A streamed run does not get into it by itself: it stops
+    # with halt(false) and drains the FIFOs through read_rx(). Remove the marker with the fix.
+    @unittest.expectedFailure
+    def test_run_after_a_halt_that_discarded_pairs(self):
+        # A program started with the register commands, with both receivers on in its WAIT.
+        # halt_and_reset waits for the WAIT to end and then discards 2000 and 1000 pairs.
+        program = [*receivers(), output(16, RX_ON), wait(200_000), FINISH]
+        with simulator(TX_STREAMING) as sim:
+            sim.request({'mar_mem': pack(program)})
+            sim.request({'ctrl': 1})
+            for _ in range(30):  # bus accesses, for the FSM to get into the WAIT
+                registers = sim.request({'regstatus': 0})[0]['regstatus']
+            # Up to here everything holds today: with the fix the whole test passes.
+            self.assertEqual(registers[0] >> 24, 3)  # COUNTDOWN
+            self.assertGreater(registers[6] & 0xFFFF, 0)  # receiver 0 has pairs in its FIFO
+            self.assertIs(sim.request({'halt_and_reset': 0})[0]['halt_and_reset'], True)
+            self.assertEqual(sim.request({'regstatus': 0})[0]['regstatus'][6], 0)  # pairs in the FIFOs
+            result = self.stream(sim, self.RECOVERY, ring=False)
+            self.assert_completed(result)
+            self.assertEqual(result.verified_pairs, (0, 0))
+            self.assertEqual(sim.close(), 0)
+
 
 if __name__ == '__main__':
     def loopback_only(event, details):
