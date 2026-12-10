@@ -762,6 +762,27 @@ class ModelTest(unittest.TestCase):
         # the OCRA1 updates its four DACs together
         self.assertEqual([s for _, s in states], [(0,) * 4, (100001, 120002, 130003, 140004), (0,) * 4])
 
+    def test_park_leaves_grad_ctrl_clear(self):
+        """After the park the gradient control word is clear, as after the
+        client's init_hw(): a gradient word written directly afterwards
+        strobes no serialiser, so no DAC output changes."""
+        sc.command({'run_seq': fhd_sequence(10).tobytes()}, self.s)
+        sc.command({'set_gpa_zero_words': fhd_park_words}, self.s)
+        self._regstatus()
+        halted, status, regs = self._halt_and_reset()
+        sc.command({'direct': (mc.GRAD_MSB << 24) | 0x0008}, self.s)
+        sc.command({'direct': (mc.GRAD_LSB << 24) | 0x1234}, self.s)
+        # let the simulator run on for about 14000 ticks: several SPI transfers
+        sc.command({'test_bus': 2000}, self.s)
+        latch = self._regstatus()[2]
+        close_sim(self.s, self.p)
+        states = output_states(read_sim_trace(), CSV_FHD)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(latch, 0, "status latch after the direct write: 0x{:x}".format(latch))
+        zero, values = (FHD_ZERO,) * 4, (0x1111, 0x2222, 0x3333, 0x4444)
+        self.assertEqual([s for _, s in states], park_states(zero, values) + park_states(values, zero)[1:])
+
     def test_halt_and_reset_clears_gates(self):
         """halt_and_reset clears the TX gate, RX gate, trigger output and LEDs"""
         sc.command({'direct': (mc.GATES_LEDS << 24) | 0x5507}, self.s)
@@ -775,12 +796,11 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(gates, [(0, 0, 0), (1, 1, 1), (0, 0, 0)])
         self.assertEqual(leds, [(0,), (0x55,), (0,)])
 
-    def test_halt_in_long_wait(self):
-        """halt_and_reset while the FSM is in a WAIT of 6 million ticks: the
-        FSM honours a stop only when the WAIT ends, so the server has to keep
-        the stop request up until then. The program must not run on, and the
-        outputs must be parked afterwards."""
-        wait_ticks = 6000000
+    def _check_halt_in_wait(self, wait_ticks):
+        """halt_and_reset while the FSM is in a WAIT: the FSM honours a stop
+        only when the WAIT ends, so the server has to keep the stop request
+        up until then. The program must not run on, and the outputs must be
+        parked afterwards."""
         sc.command({'run_seq': fhd_sequence(10).tobytes()}, self.s)
         sc.command({'set_gpa_zero_words': fhd_park_words}, self.s)
         program = np.array([mc.insta(mc.IWAIT, wait_ticks),
@@ -805,6 +825,15 @@ class ModelTest(unittest.TestCase):
         self.assertEqual([s for _, s in states], park_states(zero, values) + park_states(values, zero)[1:])
         # parked after the WAIT had ended, not during it
         self.assertGreater(states[5][0], wait_ticks)
+
+    def test_halt_in_long_wait(self):
+        """Stop requested inside a WAIT of 6 million ticks"""
+        self._check_halt_in_wait(6000000)
+
+    def test_halt_in_longest_wait(self):
+        """Stop requested inside the longest possible WAIT (16,777,215 ticks):
+        the server's halt budget has to cover it"""
+        self._check_halt_in_wait(mc.COUNTER_MAX)
 
     def test_halt_program_without_wait(self):
         """halt_and_reset while the FSM runs a program with no WAIT, TRIG or
