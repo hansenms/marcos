@@ -15,6 +15,7 @@
 #include <queue>
 #include <atomic>
 #include "mpack/mpack.h"
+#include "tx_stream_clock.hpp"
 
 // Memory-mapped device sizes
 static const unsigned PAGESIZE = sysconf(_SC_PAGESIZE); // should be 4096 (4KiB) on both x86_64 and ARM
@@ -62,17 +63,25 @@ struct rx_chunk {
 
 class hardware {
 public:
-	explicit hardware(bool enable_tx_stream = false);
+	/// @param stream_clock time source for the TX streaming time
+	/// rules; null selects the monotonic clock (see
+	/// tx_stream_clock.hpp). Not owned.
+	/// @param emulated_mem_file file that stands in for the
+	/// memory-mapped devices when not compiled for the ARM; null
+	/// selects the default path. Ignored on the ARM.
+	explicit hardware(bool enable_tx_stream = false, tx_stream_clock *stream_clock = nullptr,
+	                  const char *emulated_mem_file = nullptr);
 	~hardware();
 
 	int run_request(server_action &sa, tx_stream_ingress *tx_stream = nullptr);
 	bool tx_stream_enabled() const { return _tx_stream_enabled; }
+	tx_stream_clock &tx_stream_time() { return *_tx_stream_clock; }
 	bool fpga_idle();
 
 	/// @brief Set up shared memory, control registers etc; these
 	/// aspects are not client-configurable. If compiled on x86,
 	/// just mimics the shared memory.
-	void init_mem();
+	void init_mem(const char *emulated_mem_file = nullptr);
 
 	/// @brief Halt the FSM, interrupting any ongoing sequence and/or readout in progress
 	void halt(bool discard_pending_rx = true);
@@ -88,6 +97,8 @@ public:
 	void halt_and_reset(server_action *sa = nullptr);
 private:
 	const bool _tx_stream_enabled;
+	tx_stream_wall_clock _wall_clock;
+	tx_stream_clock *const _tx_stream_clock;
 	void park_tx_stream(server_action &sa);
 
 	/// @brief Pre-computed 32-bit direct-write words that drive

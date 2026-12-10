@@ -18,8 +18,10 @@ extern marga_model *mm;
 // #define debug_printf(...) printf(__VA_ARGS__)
 #define debug_printf(...)
 
-hardware::hardware(bool enable_tx_stream) : _tx_stream_enabled(enable_tx_stream) {
-	init_mem();
+hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock, const char *emulated_mem_file) :
+    _tx_stream_enabled(enable_tx_stream),
+    _tx_stream_clock(stream_clock ? stream_clock : &_wall_clock) {
+	init_mem(emulated_mem_file);
 }
 
 hardware::~hardware() {
@@ -402,10 +404,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			                                  std::ref(pending_credit));
 		}
 
-		const auto now = [] {
-			return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count());
-		};
+		// The refill deadline is measured on the time base of the FPGA.
+		const auto now = [this] { return _tx_stream_clock->fpga_ns(); };
 		// Start the FPGA only after all of the prefill MMIO writes are fenced.
 		if (tx_stream) deadline.arm(now());
 		wr32(_ctrl, 0x1);
@@ -427,6 +427,11 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			}
 			const auto sample = tx_stream ? now() : 0;
 			uint32_t exec = rd32(_exec);
+#ifdef VERILATOR_BUILD
+			// A model that can no longer advance reads as zero and would
+			// never report HALT. The reason is added to the reply below.
+			if (::mm->failure()) break;
+#endif
 			uint32_t state = exec >> 24;
 			size_t pc_hw = (exec & 0xffffff) << 2; // convert to mem offset
 
@@ -839,6 +844,15 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 #endif
 	}
 
+#ifdef VERILATOR_BUILD
+	// Whatever was asked: values read from a model that has stopped
+	// advancing are not data. Say so in every reply from then on.
+	if (::mm->failure()) {
+		++problems;
+		sa.add_error(::mm->failure());
+	}
+#endif
+
 	// Final housekeeping
 	mpack_finish_map(wr);
 
@@ -858,23 +872,23 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 	return problems;
 }
 
-void hardware::init_mem() {
+void hardware::init_mem(const char *emulated_mem_file) {
 #ifdef __arm__
 	int fd = open("/dev/mem", O_RDWR);
 	if (fd < 0) {
 		throw hw_error("failed to access memory device - check sudo permissions and/or platform");
 	}
 #else
-	char tempfile[100] = "/tmp/marcos_server_mem";
+	const char *tempfile = emulated_mem_file ? emulated_mem_file : "/tmp/marcos_server_mem";
 
 	int fd = open(tempfile, O_RDWR);
 	if (fd < 0) {
 		char errstr[1024];
 		size_t filesize_KiB = 4 * END_OFFSET / EMU_PAGESIZE; // 4 because 4 KiB / page
-		sprintf(errstr, "Failed to open simulated memory device.\n"
-		                "Check whether %s exists, and if not create it using:\n"
-		                "fallocate -l %ldKiB %s",
-		        tempfile, filesize_KiB, tempfile);
+		snprintf(errstr, sizeof(errstr), "Failed to open simulated memory device.\n"
+		                                 "Check whether %s exists, and if not create it using:\n"
+		                                 "fallocate -l %ldKiB %s",
+		         tempfile, filesize_KiB, tempfile);
 		throw hw_error(errstr);
 	}
 #endif
@@ -1045,6 +1059,9 @@ bool hardware::write_gpa_word_direct(uint32_t word) {
 unsigned hardware::read_rx(std::vector<uint32_t> &rx0_i, std::vector<uint32_t> &rx0_q,
                            std::vector<uint32_t> &rx1_i, std::vector<uint32_t> &rx1_q,
                            const unsigned max_reads) {
+#ifdef VERILATOR_BUILD
+	const size_t rx0_pairs = rx0_i.size(), rx1_pairs = rx1_i.size();
+#endif
 	uint32_t rxlocs = rd32(_rx_locs);
 	int fifo0_locs = rxlocs & 0xffff, fifo1_locs = rxlocs >> 16;
 
@@ -1085,6 +1102,15 @@ unsigned hardware::read_rx(std::vector<uint32_t> &rx0_i, std::vector<uint32_t> &
 	// (this is purely to make the simulation behaviour more realistic)
 #ifdef VERILATOR_BUILD
 	rd32(_rx1_q_data);
+
+	// A model that stopped advancing during this call read as zero
+	// from then on: keep none of the pairs of this call as samples.
+	if (::mm->failure()) {
+		rx0_i.resize(rx0_pairs);
+		rx0_q.resize(rx0_pairs);
+		rx1_i.resize(rx1_pairs);
+		rx1_q.resize(rx1_pairs);
+	}
 #endif
 
 	// return the FIFO closest to filling

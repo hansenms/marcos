@@ -63,6 +63,12 @@
    A reasonable .sav file is in the src folder; open the trace with =gtkwave marga_sim.fst ../src/marga_sim.sav= .
    Note that the server must be gracefully closed by a network command (see the =test_exit()= testcase in =test_server.py= for an example) before the FST file is finalised.
 
+   =marga_sim= listens on 127.0.0.1, port 11111.
+   Options before or after the dump arguments change that and the other fixed resources, so that several simulators can run side by side: =--listen ADDRESS=, =--port PORT= (0 lets the system choose a port; the =Listening on= line on stderr reports it) and =--mem-file PATH= (the file standing in for the hardware memory space).
+   =--max-sim-cycles N= sets the simulated-time limit (default 100 million clock cycles, 0 for no limit); when it is reached the model stops, every reply carries an error and the exit status is 3.
+   =--experimental-tx-streaming-gpa-fhdo= and =--max-request-mib= work as in =marcos_server=; see =docs/tx_streaming.md=.
+   Run =marga_sim --help= for the list.
+
 
 ** [OLD, WILL BE REMOVED AND PUT INTO THE WIKI] Instruction set [WIP]
 

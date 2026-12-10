@@ -52,6 +52,41 @@ python3 -B server/tests/check_tx_stream.py --client-smoke
 PYTHONPATH=client/src python3 -B client/tests/test_incremental.py
 ```
 
+`server/tests/check_tx_stream_clock.py` builds and runs a unit test of the two
+time bases described below, on a local socket pair.
+
+## RTL simulator
+
+`marga_sim` links the server sources to the Verilated Marga core. It accepts
+the server's `--experimental-tx-streaming-gpa-fhdo` and `--max-request-mib`
+options, so both TX streaming protocols can run against the RTL. TX streaming
+is off unless the flag is given, as on the server. `just test-marga-sim` runs
+`client/tests/test_marga_sim.py` after the whole-upload tests.
+
+The server measures its TX streaming time rules on two time bases
+(`server/src/tx_stream_clock.hpp`). On the board both are the monotonic
+clock. A simulated FPGA advances only inside bus accesses and far slower than
+real time, so `marga_sim` supplies simulated time for one of them:
+
+| Rule | Time base in `marga_sim` |
+| --- | --- |
+| Refill guard on the committed instruction frontier | Simulated FPGA time: model clock cycles at 122.88 MHz. A refill is late when the simulated FPGA is about to run out of committed instructions, however long that takes on the wall clock. |
+| Host activity lease | Wall clock. Host silence is a property of the client, not of the model. |
+| Handshake, reply and drain time-outs | Wall clock. They are waits on the socket. |
+
+Further `marga_sim` options, for running a private instance next to others:
+
+| Option | Meaning |
+| --- | --- |
+| `--listen ADDRESS` | IPv4 address to listen on. Default `127.0.0.1`. |
+| `--port PORT` | TCP port. Default 11111. With 0 the system chooses a free port; the `Listening on` line on stderr reports it. |
+| `--mem-file PATH` | Existing 516 KiB file that stands in for the device memory. Default `/tmp/marcos_server_mem`. |
+| `--max-sim-cycles N` | Simulated-time limit in clock cycles. Default 100,000,000 (0.81 s of FPGA time); 0 removes it. |
+
+When the simulated-time limit is reached the model stops. `marga_sim` reports
+it once on stderr, registers read as zero from then on, every reply carries
+an error that names the limit, and the exit status is 3.
+
 ## Circular ARM ingress (TXS2)
 
 TXS2 is explicitly selected independently of the original TXS1 session. Look

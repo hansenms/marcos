@@ -60,6 +60,9 @@ public:
 
     bool idle() const { return state == 0 && control == 0; }
 
+    // This model has no simulated-time limit (see marga_model::failure in marga/src).
+    const char *failure() const { return nullptr; }
+
     void step() {
         // The accelerated fixture can skip a WAIT when
         // BRAM has ample data to execute the next instruction. Near an input
