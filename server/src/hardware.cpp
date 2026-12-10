@@ -946,6 +946,9 @@ hardware::fsm_stop hardware::wait_fsm_stop() {
 		// memory holds no WAIT, TRIG or FINISH and never will stop it.
 		if (state == MAR_STATE_RUN && elapsed >= halt_run_budget && polls >= halt_run_min_polls) return fsm_stop::running;
 		if (elapsed >= halt_wait_budget && polls >= halt_wait_min_polls) return fsm_stop::timed_out;
+		// Now and then, see that the registers still answer: the stop
+		// request must read back (see halt()).
+		if ((polls & 0xffff) == 0xffff && rd32(_ctrl) != 0x2) return fsm_stop::timed_out;
 	}
 }
 
