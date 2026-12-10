@@ -16,7 +16,12 @@ deadline is. It checks:
    an interval of 2 ms the first window arrives while the program is incomplete, the rest
    of the program is sent only then, and the run completes with one Rx packet per window.
    Without the option the same program, sent at once, returns both windows in one packet
-   when it has ended.
+   when it has ended;
+4. a flush that finds no free Rx buffer. A second build of the fixture, with a sender
+   thread that sleeps before every Rx packet, runs twelve windows with an interval of
+   1 ms. The server has four buffers: three windows leave by time, the flush of the
+   fourth has to wait, and the pairs of the others stay in the buffer that is being
+   filled until the run ends. Every pair arrives, in order.
 
 The simulator tests (client/tests/test_marga_sim_streaming.py) check the flush itself more
 closely, on the RTL; they do not run marcos_server's own main().
@@ -80,7 +85,9 @@ def run(port, program, *, rest_after_first_rx):
             session.data_through(len(program.words) - 1)
             session.finish()
 
-        if not rest_after_first_rx:
+        if program.admission == len(program.words):
+            sent_after = 0  # complete before Start
+        elif not rest_after_first_rx:
             send_rest()
         for reply in session.replies():
             if reply[0] != 3:
@@ -97,6 +104,49 @@ def run(port, program, *, rest_after_first_rx):
                 send_rest()
     fixture.check_idle(port)
     return packets, sent_after, status
+
+
+def twelve_windows():
+    words = [fixture.output(3, 512), fixture.output(15, 7)]
+    for _ in range(12):
+        words += [*fixture.rx_gate(64), fixture.wait(500_000)]
+    words += [fixture.output(15, 0), fixture.FINISH]
+    return fixture.Program(tuple(words), len(words), 12, 12 * 64)
+
+
+def build_slow_sender(root, zig):
+    """The fixture that build_fixture() left in root/src, with a sender thread that takes
+    0.3 s for every Rx packet: far longer than the whole run of twelve_windows() takes."""
+    source, build = root / 'src', root / 'slow-sender'
+    fixture.substitute(source / 'hardware.cpp', '\t\tmpack_write_u32(&w, marcos_rx_chunk);',
+                       '\t\tstd::this_thread::sleep_for(std::chrono::milliseconds(300));\n'
+                       '\t\tmpack_write_u32(&w, marcos_rx_chunk);')
+    build.mkdir()
+    subprocess.run([zig, 'c++', '-std=c++17', '-O3', '-pthread', '-DVERILATOR_BUILD',
+                    f'-DMARCOS_TX_STREAM_RING_WORDS={fixture.ARM_TEST_RING_WORDS}',
+                    'hardware.cpp', 'iface.cpp', 'marcos_server.cpp', 'loopback_main.cpp', 'mpack.o',
+                    '-o', str(build / 'marcos_general_sim')], cwd=source, check=True, timeout=180)
+    return build
+
+
+def pool_info(status):
+    (info,) = [info for info in status['infos'] if info.startswith('rx chunk pool: ')]
+    return dict(item.split('=') for item in info.removeprefix('rx chunk pool: ').split(', '))
+
+
+def check_no_free_buffer(slow):
+    # The model runs a complete program far ahead of the wall clock (twelve windows in a few
+    # milliseconds), so even the sender thread as it is may fall behind here. The slow one
+    # makes it certain: it holds the first packet until long after the run has ended.
+    program = twelve_windows()
+    with fixture.native_server(slow, TX_STREAMING, RX_FLUSH, '1') as (port, _):
+        # run() checks every pair against the model's numbering: none missing, none out of order.
+        packets, _, status = run(port, program, rest_after_first_rx=False)
+        assert not status.get('errors') and sum(packets) == 12 * 64, (packets, status)
+        assert packets[:3] == [64] * 3 and len(packets) < 12, packets
+        pool = pool_info(status)
+        assert pool['size'] == '4' and pool['low watermark'] == '0' and int(pool['empty count']) > 0, status
+    return {'rx_packets': packets, 'status': status}
 
 
 def check(root):
@@ -141,6 +191,7 @@ def main():
         fixture.build_fixture(checkout, root, zig, ring_words=fixture.ARM_TEST_RING_WORDS)
         refused = check_option(root / 'marcos_general_sim', root)
         results = check(root)
+        results['interval 1 ms, slow sender'] = check_no_free_buffer(build_slow_sender(root, zig))
     print(f'PASS marcos_server checks {RX_FLUSH}: usage, {refused} refused command lines')
     for name, result in results.items():
         print(f"PASS {name}: Rx packets of {result['rx_packets']} pairs; infos {result['status'].get('infos', [])}")
