@@ -113,7 +113,7 @@ struct marga_csv {
 	}
 };
 
-marga_model::marga_model(int argc, char *argv[]) : MAX_SIM_TIME(200e6) {
+marga_model::marga_model(int argc, char *argv[], vluint64_t max_cycles) : MAX_SIM_TIME(max_cycles * 10) {
 	auto filepath_csv = string(argv[0]) + ".csv", filepath_fst = string(argv[0]) + ".fst";
 	if (argc > 1) {
 		string csvs("csv"), fsts("fst"), boths("both");
@@ -207,7 +207,7 @@ vluint64_t marga_model::cycles() const {
 }
 
 int marga_model::tick() {
-	if (main_time < MAX_SIM_TIME) {
+	if (MAX_SIM_TIME == 0 or main_time < MAX_SIM_TIME) {
 		// TODO: progress bar
 
 		if (_fst_output) tfp->dump(main_time); // NOTE: time in ns assuming 100 MHz clock
@@ -221,6 +221,16 @@ int marga_model::tick() {
 		main_time += 5; // increment time after CSV was written
 		return 0;
 	} else {
+		if (_failure.empty()) {
+			_failure = "marga_sim reached its simulated-time limit of " + to_string(cycles())
+			        + " clock cycles: the FPGA model has stopped and its registers read as zero."
+			          " Restart marga_sim with a higher --max-sim-cycles.";
+			fprintf(stderr, "marga_sim: simulated-time limit of %llu clock cycles reached.\n"
+			                "marga_sim: the FPGA model has stopped: from now on every register read returns 0,"
+			                " every write is dropped and every reply carries an error.\n"
+			                "marga_sim: restart with a higher --max-sim-cycles (0 removes the limit).\n",
+			        (unsigned long long)cycles());
+		}
 		return -1;
 	}
 }
@@ -228,7 +238,7 @@ int marga_model::tick() {
 uint32_t marga_model::rd32(uint32_t addr) {
 	static const unsigned READ_TICKS_SLOW = 10000;
 
-	tick();
+	if (tick()) return 0; // stopped at the simulated-time limit
 
 	vmm->s0_axi_arvalid = 1;
 	vmm->s0_axi_araddr = addr;
@@ -236,7 +246,7 @@ uint32_t marga_model::rd32(uint32_t addr) {
 	// wait for address to be accepted
 	unsigned read_ticks = 0;
 	while (!vmm->s0_axi_arready) {
-		tick();
+		if (tick()) return 0;
 		read_ticks++;
 		if (read_ticks > READ_TICKS_SLOW) {
 			cout << main_time << "ns: Slow to accept read address " << addr << endl;
@@ -248,7 +258,7 @@ uint32_t marga_model::rd32(uint32_t addr) {
 	read_ticks = 0;
 
 	while (!vmm->s0_axi_rvalid) {
-		tick();
+		if (tick()) return 0;
 		read_ticks++;
 		if (read_ticks > READ_TICKS_SLOW) {
 			cout << main_time << "ns: Slow to return data at address " << addr << endl;
@@ -265,13 +275,13 @@ uint32_t marga_model::rd32(uint32_t addr) {
 	tick(); // 1 full clock cycle
 	vmm->s0_axi_rready = 0;
 
-	return data;
+	return failure() ? 0 : data; // a read that the limit cut short is not data
 }
 
 void marga_model::wr32(uint32_t addr, uint32_t data) {
 	static const unsigned WRITE_TICKS_SLOW = 10000;
 
-	tick();
+	if (tick()) return; // stopped at the simulated-time limit
 
 	vmm->s0_axi_wdata = data;
 	vmm->s0_axi_awaddr = addr;
@@ -281,7 +291,7 @@ void marga_model::wr32(uint32_t addr, uint32_t data) {
 	// wait for marga to be ready
 	unsigned write_ticks = 0;
 	while (!(vmm->s0_axi_awready and vmm->s0_axi_wready)) {
-		tick();
+		if (tick()) return;
 		write_ticks++;
 		if (write_ticks > WRITE_TICKS_SLOW) {
 			cout << main_time << ": Slow to write to address " << addr << endl;

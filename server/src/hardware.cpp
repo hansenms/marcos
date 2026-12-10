@@ -427,6 +427,11 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			}
 			const auto sample = tx_stream ? now() : 0;
 			uint32_t exec = rd32(_exec);
+#ifdef VERILATOR_BUILD
+			// A model that can no longer advance reads as zero and would
+			// never report HALT. The reason is added to the reply below.
+			if (::mm->failure()) break;
+#endif
 			uint32_t state = exec >> 24;
 			size_t pc_hw = (exec & 0xffffff) << 2; // convert to mem offset
 
@@ -838,6 +843,15 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 
 #endif
 	}
+
+#ifdef VERILATOR_BUILD
+	// Whatever was asked: values read from a model that has stopped
+	// advancing are not data. Say so in every reply from then on.
+	if (::mm->failure()) {
+		++problems;
+		sa.add_error(::mm->failure());
+	}
+#endif
 
 	// Final housekeeping
 	mpack_finish_map(wr);

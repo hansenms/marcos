@@ -67,12 +67,16 @@ static void usage(std::ostream &out) {
 	    << "Options:\n"
 	    << "  --experimental-tx-streaming-gpa-fhdo  accept TX streaming runs, as marcos_server does with this flag\n"
 	    << "  --max-request-mib 32..160  complete legacy request limit in MiB, including MessagePack framing"
-	    << " (default " << iface::default_max_request_mib << ")\n";
+	    << " (default " << iface::default_max_request_mib << ")\n"
+	    << "  --max-sim-cycles N         simulated-time limit in clock cycles; 0 removes it"
+	    << " (default " << marga_model::DEFAULT_MAX_CYCLES << ")\n"
+	    << "Exit status 3: the simulated-time limit was reached.\n";
 }
 
 int main(int argc, char *argv[]) {
 	bool tx_stream = false;
 	unsigned long long max_request_mib = iface::default_max_request_mib;
+	unsigned long long max_cycles = marga_model::DEFAULT_MAX_CYCLES;
 	// Everything that is not an option goes to the model (dump type and paths), as before.
 	std::vector<char *> model_args{argv[0]};
 	for (int i = 1; i < argc; ++i) {
@@ -85,6 +89,11 @@ int main(int argc, char *argv[]) {
 		} else if (arg == "--max-request-mib" && has_value) {
 			if (!parse_number(argv[++i], 32, 160, max_request_mib)) {
 				std::cerr << "Use --max-request-mib with an integer from 32 to 160.\n";
+				return 2;
+			}
+		} else if (arg == "--max-sim-cycles" && has_value) {
+			if (!parse_number(argv[++i], 0, 1000000000000000ull, max_cycles)) {
+				std::cerr << "Use --max-sim-cycles with an integer from 0 (no limit) to 10^15.\n";
 				return 2;
 			}
 		} else {
@@ -101,14 +110,16 @@ int main(int argc, char *argv[]) {
 
 	std::cout << "MaRCoS server + MARGA sim model, version " << SERVER_VERSION_STR << std::endl;
 
-	mm = new marga_model(int(model_args.size()), model_args.data());
+	mm = new marga_model(int(model_args.size()), model_args.data(), max_cycles);
 	sim_stream_clock stream_clock;
 	hw = new hardware(tx_stream, &stream_clock);
 	ifa = new iface(11111, unsigned(max_request_mib));
 	ifa->run_stream();
+	const bool failed = mm->failure() != nullptr;
 
 	// Cleanup
 	delete hw;
 	delete ifa;
 	delete mm;
+	return failed ? 3 : 0;
 }
