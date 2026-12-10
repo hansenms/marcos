@@ -25,6 +25,43 @@ synthetic FPGA I/O and exercises both transfer modes without a Red Pitaya.
 The portable build still needs hardware qualification. The software stop path
 and the separate FPGA gradient watchdog have different failure coverage.
 
+* Halting a sequence and parking the outputs
+
+=halt_and_reset=, the end of a TX streaming run and a =run_seq= that is cut
+short all stop the sequencer in the same way, and then put the outputs in a
+safe state with direct writes. What the software can and cannot do here follows
+from the FPGA image, which the server does not change:
+
+- The sequencer looks at the stop request only when a =WAIT= or a trigger wait
+  ends. A stop therefore takes effect at the end of the current =WAIT=, up to
+  2^24 clock cycles later (137 ms at 122.88 MHz). The server keeps the request
+  asserted and waits for up to 250 ms of wall-clock time.
+- A program with no =WAIT=, =TRIG= or =FINISH= anywhere in the 65536-word
+  instruction memory never looks at the request. The server notices this after
+  2 ms, ends the program by overwriting the instruction memory with =FINISH=,
+  and reports a warning.
+- If the sequencer still does not stop, the reply carries an error (and
+  =halt_and_reset= returns false). The stop request stays asserted, so that the
+  program cannot get past its next =WAIT=. The outputs are left as the program
+  set them: the FPGA takes direct writes only while the sequencer is idle, so
+  there is nothing the server could write. Send =halt_and_reset= again to retry.
+  A =run_seq= is refused while the previous program cannot be stopped.
+
+Once the sequencer is idle, =halt_and_reset= turns the receivers off, zeroes
+the four TX outputs, clears the TX gate, RX gate, trigger output and LEDs, and
+parks the gradient DACs with the four words registered by
+=set_gpa_zero_words=. A TX streaming run does the same with its own GPA-FHDO
+park words.
+
+For the park the server sets the gradient control word itself: the board that
+the park words belong to, the slowest SPI clock (divider 63), and the
+serialiser strobed by the LSB half of a word only. It waits for the serialiser
+to finish before every write and clears the control word afterwards. A compiled
+sequence leaves the control word with the MSB half strobing the serialiser as
+well; parking in that state sent the first word with the last DAC code of the
+sequence and collided on every word. Park words that are not DAC writes of the
+OCRA1 or the GPA-FHDO are written with the control word left as it is.
+
 * Distribution model
 
 =marcos_server= is a C++ binary that runs *on the Red Pitaya*. It is never imported by Python — a consumer copies the binary onto the board and runs it. The default consumer reference is therefore a **pinned, prebuilt binary artifact** rather than a from-source compile:
