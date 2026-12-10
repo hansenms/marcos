@@ -1268,6 +1268,12 @@ void hardware::discard_rx() {
 				--fifo1_locs;
 			}
 		}
+#ifdef VERILATOR_BUILD
+		// Let the FIFO fill register catch up before it is read again, as
+		// read_rx() does. In marga_sim it still counts the pair just taken;
+		// one pair too many would be popped and the fill count would wrap.
+		rd32(_rx1_q_data);
+#endif
 	}
 }
 

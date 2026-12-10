@@ -940,17 +940,13 @@ class ReceiveTests(StreamingTestCase):
                 self.assertEqual(len(rows), behind + 1)
                 self.assert_parked(rows, behind, channels=())
 
-    # Known defect of the simulator build, not of TX streaming; upstream main has it too.
     # hardware::discard_rx() reads the fill register of the receive FIFOs right after it has
-    # taken the last pair. In marga_sim the register still counts that pair, discard_rx() takes
-    # one pair more than the FIFO holds, and the fill count of marfifo.sv wraps to 16,383. The
-    # next run then starts on a FIFO that reads as full: it returns 16,383 stale pairs and
-    # "RX FIFO/s full during sequence". read_rx() has a settle read for this (VERILATOR_BUILD),
-    # discard_rx() has none; with one added there this test passes. On the board a register
-    # read takes about 16 clock cycles and the register lags by about 4, so the defect is not
-    # expected there (not tested). A streamed run does not get into it by itself: it stops
-    # with halt(false) and drains the FIFOs through read_rx(). Remove the marker with the fix.
-    @unittest.expectedFailure
+    # taken the last pair. In marga_sim the register still counts that pair; without a settle
+    # read (VERILATOR_BUILD, as in read_rx()) discard_rx() took one pair more than the FIFO
+    # held, the fill count of marfifo.sv wrapped to 16,383, and the next run returned 16,383
+    # stale pairs and "RX FIFO/s full during sequence". Upstream main has the same defect in
+    # its simulator build. On the board a register read takes about 16 clock cycles and the
+    # register lags by about 4, so it is not expected there (not tested).
     def test_run_after_a_halt_that_discarded_pairs(self):
         # A program started with the register commands, with both receivers on in its WAIT.
         # halt_and_reset waits for the WAIT to end and then discards 2000 and 1000 pairs.
