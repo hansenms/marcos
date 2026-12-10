@@ -174,6 +174,11 @@ class StreamingTestCase(unittest.TestCase):
         self.assertEqual(result.client_errors, ())
         self.assertTrue(result.completed)
 
+    def assert_failed(self, result, *errors):
+        """The server ended the run with exactly these errors, and the client says so."""
+        self.assertEqual(result.status.get('errors', []), list(errors))
+        self.assertFalse(result.completed)
+
     def assert_idle(self, sim):
         """On a fresh connection: the FSM is idle, and nothing has set the latched gradient
         and output buffer errors since the server last read them, at the end of the run."""
@@ -537,8 +542,7 @@ class StoppedRunTests(StreamingTestCase):
                     released.set()
                 # The heartbeats of the client went on, so this is not the lease. The park
                 # raised no gradient error.
-                self.assertEqual(result.status['errors'], [REFILL_ERROR, NOT_COPIED.format(4 * len(self.TAIL))])
-                self.assertFalse(result.completed)
+                self.assert_failed(result, REFILL_ERROR, NOT_COPIED.format(4 * len(self.TAIL)))
                 self.assert_idle(sim)
                 self.assert_recovers(sim, ring=ring)
                 self.assertEqual(sim.close(), 0)
@@ -576,10 +580,9 @@ class StoppedRunTests(StreamingTestCase):
                     released.set()
                 # What the server finds when it is back depends on where in its loop it was
                 # held up: the FSM halted with words outstanding, or the deadline long past.
-                errors = result.status['errors']
-                self.assertIn(errors[0], (SENTINEL_ERROR, REFILL_ERROR))
-                self.assertEqual(errors[1:], [NOT_COPIED.format(4 * len(self.TAIL))])
-                self.assertFalse(result.completed)
+                errors = result.status.get('errors', [])
+                self.assertIn(errors[:1], ([SENTINEL_ERROR], [REFILL_ERROR]))
+                self.assert_failed(result, errors[0], NOT_COPIED.format(4 * len(self.TAIL)))
                 self.assert_idle(sim)
                 self.assert_recovers(sim, ring=ring)
                 self.assertEqual(sim.close(), 0)
@@ -613,33 +616,45 @@ class StoppedRunTests(StreamingTestCase):
                    output(5, 0), gates(), FINISH]
 
     def cancelled_on_first_chunk(self, sim, program, *, ring):
+        """Returns the output log, and the pairs that each receiver produced while it was on:
+        one for every full period of its rate, until the server switched it off."""
         cancel = Event()
         result = self.stream(sim, program, ring=ring, cancel=cancel, on_rx=lambda index, samples: cancel.set())
-        self.assertEqual(result.status['errors'], [CANCEL_ERROR])
-        self.assertFalse(result.completed)
-        self.assertGreaterEqual(result.verified_pairs[0], 4096)
+        self.assert_failed(result, CANCEL_ERROR)
         self.assert_idle(sim)
         self.assert_recovers(sim, ring=ring)
         self.assertEqual(sim.close(), 0)
-        return self.without_recovery(sim.output_rows())
+        rows = self.without_recovery(sim.output_rows())
+        on = next(row[0] for row in rows if row[RX0_ENABLED])
+        off = next(row[0] for before, row in zip(rows, rows[1:]) if before[RX0_ENABLED] and not row[RX0_ENABLED])
+        return rows, result.verified_pairs, tuple((off - on) // rate for rate in RX_RATES_SET)
 
     def test_cancel_inside_a_long_wait(self):
         for ring in (False, True):
             with self.subTest(ring=ring), simulator(TX_STREAMING) as sim:
-                rows = self.cancelled_on_first_chunk(sim, self.LONG_WAIT, ring=ring)
+                rows, received, produced = self.cancelled_on_first_chunk(sim, self.LONG_WAIT, ring=ring)
                 # The FPGA stopped when the WAIT was over, not before, and LED 2 behind it
                 # does not show.
                 self.assert_stopped_behind_a_wait(rows, self.LONG_WAIT, behind=wait(3_000_000))
                 self.assertNotIn(2, [row[LEDS] for row in rows])
+                # The receivers stayed on to the end of the WAIT. The server reads no pairs
+                # while it waits for the FSM to stop, so the client has what was read before
+                # and what the receive FIFO of 16,384 pairs could hold: not all of receiver 0.
+                self.assertEqual(produced, (30_000, 15_000))
+                self.assertGreaterEqual(received[0], 4096)
+                self.assertLessEqual(received[0], produced[0])
+                self.assertEqual(received[1], produced[1])
 
     def test_cancel_between_short_waits(self):
         for ring in (False, True):
             with self.subTest(ring=ring), simulator(TX_STREAMING) as sim:
-                rows = self.cancelled_on_first_chunk(sim, self.SHORT_WAITS, ring=ring)
+                rows, received, produced = self.cancelled_on_first_chunk(sim, self.SHORT_WAITS, ring=ring)
                 waits = self.assert_stopped_behind_a_wait(rows, self.SHORT_WAITS)
                 # Not before the chunk that triggered it, and long before the program's end.
                 self.assertGreater(waits, 409_600 // 20_004)
                 self.assertLess(waits, 300)
+                # Every pair up to the stop reached the client.
+                self.assertEqual(received, produced)
 
     def test_cancel_before_start(self):
         for ring in (False, True):
@@ -678,8 +693,7 @@ class StoppedRunTests(StreamingTestCase):
             began = monotonic()
             result = self.stream(sim, program, ring=True, connection=OneWayConnection)
             self.assertGreaterEqual(monotonic() - began, 3.0)  # the lease, on the wall clock
-            self.assertEqual(result.status['errors'], [LEASE_ERROR])
-            self.assertFalse(result.completed)
+            self.assert_failed(result, LEASE_ERROR)
             self.assert_idle(sim)
             self.assert_recovers(sim, ring=True)
             self.assertEqual(sim.close(), 0)
@@ -746,8 +760,7 @@ class StoppedRunTests(StreamingTestCase):
                 result = self.stream(sim, prefix, ring=ring, tail=late_tail(),
                                      capacity_words=len(prefix) + len(tail),
                                      on_rx=lambda index, samples: first_chunk.set())
-                self.assertEqual(result.status['errors'], [WORD_ERROR, NOT_COPIED.format(4 * len(tail))])
-                self.assertFalse(result.completed)
+                self.assert_failed(result, WORD_ERROR, NOT_COPIED.format(4 * len(tail)))
                 self.assert_idle(sim)
                 self.assert_recovers(sim, ring=ring)
                 self.assertEqual(sim.close(), 0)
