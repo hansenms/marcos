@@ -1059,6 +1059,9 @@ bool hardware::write_gpa_word_direct(uint32_t word) {
 unsigned hardware::read_rx(std::vector<uint32_t> &rx0_i, std::vector<uint32_t> &rx0_q,
                            std::vector<uint32_t> &rx1_i, std::vector<uint32_t> &rx1_q,
                            const unsigned max_reads) {
+#ifdef VERILATOR_BUILD
+	const size_t rx0_pairs = rx0_i.size(), rx1_pairs = rx1_i.size();
+#endif
 	uint32_t rxlocs = rd32(_rx_locs);
 	int fifo0_locs = rxlocs & 0xffff, fifo1_locs = rxlocs >> 16;
 
@@ -1099,6 +1102,15 @@ unsigned hardware::read_rx(std::vector<uint32_t> &rx0_i, std::vector<uint32_t> &
 	// (this is purely to make the simulation behaviour more realistic)
 #ifdef VERILATOR_BUILD
 	rd32(_rx1_q_data);
+
+	// A model that stopped advancing during this call read as zero
+	// from then on: keep none of the pairs of this call as samples.
+	if (::mm->failure()) {
+		rx0_i.resize(rx0_pairs);
+		rx0_q.resize(rx0_pairs);
+		rx1_i.resize(rx1_pairs);
+		rx1_q.resize(rx1_pairs);
+	}
 #endif
 
 	// return the FIFO closest to filling

@@ -195,6 +195,24 @@ class SimulatedTimeLimitTests(unittest.TestCase):
             # The LED went on; the WAIT that follows could not complete.
             self.assertEqual([led for _, led in sim.led_changes()], [5])
 
+    def test_no_sample_is_read_from_a_stopped_model(self):
+        # The receiver model copies the TX0 outputs into its samples, so every pair it
+        # produces here is the same non-zero pair, one every 20 cycles. A stopped model
+        # reads as zero: a pair read across the limit would differ. Whether the limit
+        # falls inside the read of a pair depends on the cycle, hence several limits.
+        program = pack([output(5, 0x1234), output(6, 0x2345), output(3, 20),
+                        output(16, 0x040), wait(40), output(16, 0x050), output(16, 0x040),
+                        output(16, 0x140), wait(1_000_000), output(16, 0), FINISH])
+        for limit in range(300_000, 300_200, 37):
+            with self.subTest(limit=limit), simulator('--max-sim-cycles', str(limit)) as sim:
+                replies, status = sim.request({'run_seq': program})
+                self.assertIn('simulated-time limit', ' '.join(status['errors']))
+                samples = replies['run_seq']
+                self.assertGreater(len(samples['rx0_i']), 14_000)
+                self.assertEqual(set(zip(samples['rx0_i'], samples['rx0_q'])),
+                                 {(0x12340000, 0x23450000)})
+                self.assertEqual(sim.close(), 3)
+
 
 @unittest.skipUnless(MARGA_SIM.exists(), f'{MARGA_SIM} is not built')
 class TxStreamingTests(unittest.TestCase):
