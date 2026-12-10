@@ -27,7 +27,9 @@
 # float2bin() to convert a list of input Numpy arrays in units of the
 # full-scale DAC output (i.e. [-1, 1]) into the binary BRAM data to
 # reproduce the multi-channel waveform on the GPA - should apply any
-# desired calibrations/transforms internally.
+# desired calibrations/transforms internally. It must refuse values
+# that the DAC cannot encode (see check_dac_codes() below) rather than
+# let them wrap around or spill into other bits of the serial word.
 #
 # bin2float() to convert the binary data into [-1, 1] floats.
 #
@@ -50,6 +52,90 @@ st = pdb.set_trace
 def _grad_clk_period_us(fpga_clk_freq_MHz):
     """Gradient clock period, in microseconds (~8.14ns for a 122.88 MHz RP-122)."""
     return 1 / fpga_clk_freq_MHz
+
+
+def float_values(values):
+    """Integer, boolean and half-precision numpy values as double
+    precision; anything else is returned unchanged.
+
+    The float-to-DAC conversions call this on their input before they
+    do any arithmetic. numpy computes in the data type of the array:
+    as int16, 2 * 32767 wraps around to -2, as uint8, 255 + 1 is 0, and
+    in half precision 32767 becomes 32768 and 131071.49 becomes
+    infinity. The resulting code can look valid to check_dac_codes().
+    The values -1, 0 and 1 are exact in every one of these types, so
+    converting them does not change how valid input is encoded.
+    """
+    if isinstance(values, (np.ndarray, np.generic)) and (
+            values.dtype.kind in 'biu' or (values.dtype.kind == 'f' and values.dtype.itemsize < 4)):
+        return values.astype(np.float64)
+    return values
+
+
+def check_dac_codes(codes, code_min, code_max, values, name, times=None, requested=None):
+    """Refuse output values that a DAC cannot encode.
+
+    The float-to-DAC conversions (the gradient boards' float2bin() and
+    the TX conversion in experiment.py) call this on the rounded DAC
+    codes before they cast them to integers, because the cast is where
+    an out-of-range value would otherwise silently wrap around.
+
+    codes: rounded DAC codes, still as floats (or a scalar)
+    code_min, code_max: the codes that -1 and +1 (full scale) encode to
+    values: the values that were encoded, in units of full scale; same
+    shape as codes
+    name: what to call the output in the error message
+    times: event times in microseconds, same shape as codes (optional)
+    requested: the values before calibration, if a calibration was
+    applied (optional)
+
+    values, times and requested are only used for the error message.
+
+    Raises ValueError, naming the first offending element, if any code
+    is outside [code_min, code_max] or is NaN or infinite. Nothing is
+    clipped. A value beyond full scale by less than half a DAC step
+    still rounds to the full-scale code, so it is accepted.
+    """
+    codes = np.asarray(codes)
+    if codes.size == 0:
+        return
+    # compare in double precision: numpy would round a plain Python number to the data type of codes first,
+    # and in half precision 32767 is 32768 and 65535 is infinity
+    lo, hi = np.float64(code_min), np.float64(code_max)
+    # min() and max() propagate NaN, so these two passes over the data also catch NaN and infinities
+    if lo <= codes.min() and codes.max() <= hi:
+        return
+
+    bad = np.flatnonzero( ~((codes >= lo) & (codes <= hi)) )
+    k = bad[0]
+    code = codes.flat[k]
+
+    def element(arr):
+        # the element of arr that belongs to the offending code, or None if arr was not supplied in a matching shape
+        arr = np.asarray(arr)
+        return arr.flat[k].item() if arr.shape == codes.shape else None
+
+    msg = "{:s}: value".format(name)
+    val = element(values)
+    if val is not None:
+        msg += " {!r}".format(val)
+    req = None if requested is None else element(requested)
+    if req is not None:
+        msg += " ({!r} before calibration)".format(req)
+    if codes.ndim:
+        msg += " at index {:d}".format(k)
+    t = None if times is None else element(times)
+    if t is not None:
+        msg += " (t = {!r} us)".format(t)
+    if np.isfinite(code):
+        code = float(np.real(code))
+        msg += " is outside the allowed range of -1 to 1 (full scale): it would need DAC code {:s}, valid codes are {:d} to {:d}".format(
+            "{:.0f}".format(code) if abs(code) < 1e15 else "{:.3g}".format(code), code_min, code_max)
+    else:
+        msg += " is not a finite number; the allowed range is -1 to 1 (full scale)"
+    if codes.size > 1:
+        msg += "; {:d} of {:d} values in this array are not allowed".format(bad.size, codes.size)
+    raise ValueError(msg)
 
 
 class OCRA1:
@@ -173,10 +259,18 @@ class OCRA1:
         ch_list = ['vx', 'vy', 'vz', 'vz2']
         return "ocra1_" + vstr, ch_list.index(vstr)
 
-    def float2bin(self, grad_data, channel=0):
+    def float2bin(self, grad_data, channel=0, name=None, times=None):
+        """grad_data: [-1, 1], encoded as 18-bit 2's complement codes -131071 to 131071.
+        Raises ValueError if a (calibrated) value is outside that range, NaN or infinite.
+        name, times: the user's label and event times (us) for the channel; only used in the error message."""
         cv = self.cal_values[channel]
-        gd_cal = grad_data * cv[0] + cv[1] # calibration
-        return np.round(131071.49 * gd_cal).astype(np.int32).astype(np.uint32) & 0x3ffff # 2's complement
+        gd_cal = float_values(grad_data) * cv[0] + cv[1] # calibration
+        codes = np.round(131071.49 * gd_cal)
+        # The 18-bit mask below hides any overflow: unchecked, +1.2 came out as -0.8 and 1.000001 as negative full scale
+        check_dac_codes(codes, -131071, 131071, gd_cal,
+                        "OCRA1 channel {:d}".format(channel) if name is None else "{:s} (OCRA1 channel {:d})".format(name, channel),
+                        times, None if tuple(cv) == (1, 0) else grad_data)
+        return codes.astype(np.int32).astype(np.uint32) & 0x3ffff # 2's complement
 
     def bin2float(self, grad_bin):
         return ( ((grad_bin & 0x3ffff).astype(np.int32) ^ (1 << 17)) - (1 << 17) ).astype(np.int32) / 131072
@@ -516,15 +610,25 @@ class GPAFHDO:
         ch_list = ['vx', 'vy', 'vz', 'vz2']
         return "fhdo_" + vstr, ch_list.index(vstr)
 
-    def float2bin(self, grad_vals, channel=0, cal=False):
+    def float2bin(self, grad_vals, channel=0, cal=False, name=None, times=None):
+        """grad_vals: [-1, 1], encoded as 16-bit DAC codes 0 to 0xffff.
+        Raises ValueError if a (calibrated) value is outside that range, NaN or infinite.
+        name, times: the user's label and event times (us) for the channel; only used in the error message."""
         # cal: apply calibration or not
         # Not 2's complement - 0x0 word is ~0V (-10A), 0xffff is ~+5V (+10A)
         # gr_dacbits_cal = self.calculate_corrected_dac_code(channel,gr_dacbits)
+        grad_vals = float_values(grad_vals)
         if cal:
             grad_vals_cal = self.apply_cal(grad_vals, channel)
         else:
             grad_vals_cal = grad_vals
-        gr_dacbits = np.round(32767.51 * (grad_vals_cal + 1)).astype(np.uint32)
+        codes = np.round(32767.51 * (grad_vals_cal + 1))
+        # Unchecked, a code above 0xffff carried into the channel address bits (+1.2 on channel 0 was sent to
+        # channel 1), a negative code set all the upper bits of the word, and NaN came out as code 0 (negative full scale)
+        check_dac_codes(codes, 0, 0xffff, grad_vals_cal,
+                        "GPA-FHDO channel {:d}".format(channel) if name is None else "{:s} (GPA-FHDO channel {:d})".format(name, channel),
+                        times, grad_vals if cal else None)
+        gr_dacbits = codes.astype(np.uint32)
         gr = gr_dacbits | 0x80000 | (channel << 16)
 
         # # always broadcast for the final channel (TODO: probably not needed for GPA-FHDO, check then remove)

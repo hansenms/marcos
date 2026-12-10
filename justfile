@@ -102,6 +102,17 @@ test-marga-sim *args: build-marga-sim
     cd client/tests
     python -m unittest test_marga_model test_marga_sim {{args}}
 
+# Client-side unit tests that need neither the simulator nor a Red Pitaya.
+#
+# `args` are forwarded to `python -m unittest`.
+[group('Tests')]
+test-client-offline *args:
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    cd client/tests
+    python -m unittest test_range_checks test_experiment_offline {{args}}
+
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
 # Skipped when MARCOS_RP_HOST is unset. `args` are forwarded to
