@@ -71,6 +71,7 @@ real time, so `marga_sim` supplies simulated time for one of them:
 | Rule | Time base in `marga_sim` |
 | --- | --- |
 | Refill guard on the committed instruction frontier | Simulated FPGA time: model clock cycles at 122.88 MHz. A refill is late when the simulated FPGA is about to run out of committed instructions, however long that takes on the wall clock. |
+| Time the server gives the sequencer to stop (2 ms to leave a program without a `WAIT`, 250 ms in all) | Simulated FPGA time. This rule applies to every halt, not only to TX streaming. |
 | Host activity lease | Wall clock. Host silence is a property of the client, not of the model. |
 | Handshake, reply and drain time-outs | Wall clock. They are waits on the socket. |
 
