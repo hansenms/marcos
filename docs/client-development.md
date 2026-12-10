@@ -24,6 +24,12 @@ Run the client test suite against the Marga simulator:
 pixi run just test-marga-sim
 ```
 
+Run the unit tests that need neither the simulator nor a Red Pitaya:
+
+```sh
+pixi run just test-client-offline
+```
+
 Set `MARCOS_RP_HOST` to run the server tests against a Red Pitaya:
 
 ```sh
