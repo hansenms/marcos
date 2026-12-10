@@ -18,11 +18,13 @@ accesses the bus. Three consequences for what these tests can show:
 - Programs are short: a few million clock cycles at most.
 - A moment inside a run is found through the receiver, not through the wall clock: the
   server sends a chunk for every 4096 pairs, which the model produces at a programmed rate.
-- A server that stalls or dies cannot be produced: the FPGA model stands still with it.
-  The FINISH sentinel behind the committed instructions therefore never acts alone here;
-  the server always stops the FPGA first (see ``RefillTests``).
+- A server that stalls costs no simulated time: the FPGA model stands still with it. The
+  FINISH sentinel behind the committed instructions therefore never acts by itself, the
+  server always stops the FPGA first. The simulator's ``--stall-at`` and ``--stall-cycles``
+  hold one bus access up while the model runs on; that is how a stalled server is made here.
 """
 
+import re
 from threading import Event
 from time import monotonic
 import unittest
@@ -62,6 +64,7 @@ PARKED = {**dict.fromkeys(range(1, 5), 0), **dict.fromkeys(range(5, 9), GRADIENT
 GRADIENT_LATENCY = 277
 
 REFILL_ERROR = 'TX streaming missed the committed FPGA refill deadline'
+SENTINEL_ERROR = 'TX streaming FPGA reached the pending-instruction FINISH sentinel'
 CANCEL_ERROR = 'TX streaming Cancel received'
 LEASE_ERROR = 'TX streaming host activity timed out'
 WORD_ERROR = 'TX streaming program contains an unsupported instruction or output'
@@ -547,6 +550,57 @@ class StoppedRunTests(StreamingTestCase):
                 self.assert_stopped_behind_a_wait(rows, self.PREFIX, behind=wait(3_300_000))
                 self.assertEqual({row[LEDS] for row in rows}, {0, 1, 2})
 
+    # A run starts about 197,000 clock cycles into the simulation: before it loads the prefix,
+    # the server fills the instruction memory with FINISH, at three cycles per word.
+    RUN_STARTS = 197_000
+
+    def test_fpga_halts_at_the_sentinel_when_the_server_stalls(self):
+        # The refill is withheld as above, and the server is off the bus for two million
+        # clock cycles (16 ms) around the end of the committed instructions: from before the
+        # moment at which it would have given up until long after the FPGA has run out.
+        committed = self.RUN_STARTS + ticks_of(self.PREFIX)
+        stall_at, stall_cycles = committed - 1_000_000, 2_000_000
+        for ring in (False, True):
+            released = Event()
+
+            def tail():
+                released.wait(60)
+                yield from ()
+
+            with self.subTest(ring=ring), simulator(TX_STREAMING, '--stall-at', str(stall_at),
+                                                    '--stall-cycles', str(stall_cycles)) as sim:
+                try:
+                    result = self.stream(sim, self.PREFIX, ring=ring, tail=tail(),
+                                         capacity_words=len(self.PREFIX) + len(self.TAIL))
+                finally:
+                    released.set()
+                # What the server finds when it is back depends on where in its loop it was
+                # held up: the FSM halted with words outstanding, or the deadline long past.
+                errors = result.status['errors']
+                self.assertIn(errors[0], (SENTINEL_ERROR, REFILL_ERROR))
+                self.assertEqual(errors[1:], [NOT_COPIED.format(4 * len(self.TAIL))])
+                self.assertFalse(result.completed)
+                self.assert_idle(sim)
+                self.assert_recovers(sim, ring=ring)
+                self.assertEqual(sim.close(), 0)
+                rows = self.without_recovery(sim.output_rows())
+                # With nobody to stop it the FPGA ran every committed word, LED 4 and 8
+                # included, on the programmed clock cycles, and halted at the sentinel behind
+                # them: nothing else shows, and no stale word from the instruction memory.
+                first, start, programmed = self.assert_program_rows(rows, self.PREFIX)
+                self.assertEqual(rows[first - 1][LEDS], 8)
+                self.assertEqual({row[LEDS] for row in rows}, {0, 1, 2, 4, 8})
+                # The stall did cover the end of the committed instructions, with room.
+                began, over = map(int, re.search(r'held one bus access up from clock cycle (\d+) to (\d+)',
+                                                 sim.stderr).groups())
+                ended = start + ticks_of(self.PREFIX)
+                self.assertGreater(ended - began, 500_000)
+                self.assertGreater(over - ended, 500_000)
+                # The outputs stood as the program left them until the server was back; then
+                # it cleared them and parked the gradients.
+                self.assertGreater(rows[first][0], over)
+                self.assert_parked(rows, first)
+
     # --- Cancel ------------------------------------------------------------------------
 
     # The receivers are on from the start of the long WAIT. Receiver 0 has its 4096th pair,
@@ -724,7 +778,9 @@ class ReceiveTests(StreamingTestCase):
         self.assertEqual(ticks_of(self.block(1)), self.PERIOD)
         pairs = (blocks * self.WINDOW // RX_RATES_SET[0], blocks * self.WINDOW // RX_RATES_SET[1])
 
-        for ring in (False, True):
+        # The third run adds a server that is off the bus for 150,000 clock cycles (1.2 ms) in
+        # the middle of the prefix, with the receivers on: harmless, and no pair is lost.
+        for ring, options in ((False, ()), (True, ()), (True, ('--stall-at', '3000000', '--stall-cycles', '150000'))):
             chunks, arrived, sent_after = [], [Event() for _ in pieces], []
 
             def on_rx(index, samples):
@@ -741,7 +797,7 @@ class ReceiveTests(StreamingTestCase):
                     sent_after.append(len(chunks))
                     yield pack(piece)
 
-            with self.subTest(ring=ring), simulator(TX_STREAMING) as sim:
+            with self.subTest(ring=ring, options=options), simulator(TX_STREAMING, *options) as sim:
                 result = self.stream(sim, prefix, ring=ring, tail=tail(), capacity_words=len(program),
                                      expected_pairs=pairs, on_rx=on_rx)
                 self.assert_completed(result)
@@ -760,6 +816,7 @@ class ReceiveTests(StreamingTestCase):
                 self.assertEqual((set(samples['rx0_q']), set(samples['rx1_i'])), ({0}, {0}))
                 self.assert_idle(sim)
                 self.assertEqual(sim.close(), 0)
+                self.assertEqual('held one bus access up' in sim.stderr, bool(options))
                 rows = sim.output_rows()
                 behind, _, programmed = self.assert_program_rows(rows, program)
                 self.assertEqual(sum(row[RX0_ENABLED] > before[RX0_ENABLED]
