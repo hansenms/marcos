@@ -152,6 +152,20 @@ def programmed_rows(words, before):
     return rows
 
 
+def two_lap_program():
+    """140,002 words for an instruction memory of 65,536: 2.14 laps, one LED change in every
+    block of two words. The first lap holds the execution time that the server wants in the
+    FPGA before it starts (194 clock cycles per block); the rest runs three times as dense
+    (64 cycles per block). Returns the words, the length of the start-up prefix, which is
+    larger than the memory, and the rest in pieces of a size unrelated to anything in the
+    server."""
+    slow, fast = [190] * 32_766, [60] * 37_234
+    program = [word for block, ticks in enumerate(slow + fast) for word in (leds(block % 255 + 1), wait(ticks))]
+    program += [leds(0), FINISH]
+    startup, piece = 66_000, 5_000
+    return program, startup, [pack(program[at:at + piece]) for at in range(startup, len(program), piece)]
+
+
 @unittest.skipUnless(MARGA_SIM.exists(), f'{MARGA_SIM} is not built')
 class StreamingTestCase(unittest.TestCase):
     """What the tests of this file share: one streamed run, and the checks of its outcome."""
@@ -371,16 +385,8 @@ class CompleteProgramTests(StreamingTestCase):
             self.assertEqual(len(rows), behind)
 
     def test_program_of_more_than_two_laps_in_frames(self):
-        # 140,002 words through an instruction memory of 65,536: 2.14 laps. The first lap
-        # holds the execution time that the server wants in the FPGA before it starts; the
-        # rest runs three times as dense. The start-up prefix is larger than the memory, the
-        # tail arrives in pieces of a size unrelated to anything in the server.
-        slow, fast = [190] * 32_766, [60] * 37_234
-        program = [word for block, ticks in enumerate(slow + fast) for word in (leds(block % 255 + 1), wait(ticks))]
-        program += [leds(0), FINISH]
+        program, startup, tail = two_lap_program()
         self.assertGreater(len(program), 2 * 65_536)
-        startup, piece = 66_000, 5_000
-        tail = [pack(program[at:at + piece]) for at in range(startup, len(program), piece)]
         for ring in (False, True):
             with self.subTest(ring=ring), simulator(TX_STREAMING) as sim:
                 result = self.stream(sim, program[:startup], ring=ring, tail=iter(tail), capacity_words=len(program),
@@ -591,15 +597,18 @@ class StoppedRunTests(StreamingTestCase):
                 self.assert_stopped_behind_a_wait(rows, self.PREFIX, behind=wait(3_300_000))
                 self.assertEqual({row[LEDS] for row in rows}, {0, 1, 2})
 
-    # A run starts about 197,000 clock cycles into the simulation: before it loads the prefix,
-    # the server fills the instruction memory with FINISH, at three cycles per word.
-    RUN_STARTS = 197_000
+    @staticmethod
+    def run_starts(startup_words):
+        """About the clock cycle in which the first run of a simulator starts: the server
+        first writes the instruction memory, at three clock cycles per word, with FINISH in
+        all 65,536 places and then with as much of the start-up prefix as fits."""
+        return 3 * (65_536 + min(startup_words, 65_531))
 
     def test_fpga_halts_at_the_sentinel_when_the_server_stalls(self):
         # The refill is withheld as above, and the server is off the bus for two million
         # clock cycles (16 ms) around the end of the committed instructions: from before the
         # moment at which it would have given up until long after the FPGA has run out.
-        committed = self.RUN_STARTS + ticks_of(self.PREFIX)
+        committed = self.run_starts(len(self.PREFIX)) + ticks_of(self.PREFIX)
         stall_at, stall_cycles = committed - 1_000_000, 2_000_000
         for ring in (False, True):
             released = Event()
@@ -640,6 +649,39 @@ class StoppedRunTests(StreamingTestCase):
                 # it cleared them and parked the gradients.
                 self.assertGreater(rows[first][0], over)
                 self.assert_parked(rows, first)
+
+    def test_fpga_halts_at_the_commit_frontier_when_the_server_stalls_in_mid_stream(self):
+        # The program of two laps, complete on the ARM, and a server that is off the bus for
+        # three million clock cycles early in the second lap. The instructions committed ahead
+        # of the FPGA, one lap of the memory, last 2.1 million cycles there. Behind them the
+        # memory holds the lap before: words that have run already.
+        program, startup, tail = two_lap_program()
+        stall_at = self.run_starts(startup) + 32_766 * 194 + 50_000
+        with simulator(TX_STREAMING, '--stall-at', str(stall_at), '--stall-cycles', '3000000') as sim:
+            result = self.stream(sim, program[:startup], ring=True, tail=iter(tail), capacity_words=len(program))
+            errors = result.status.get('errors', [])
+            self.assertIn(errors[:1], ([SENTINEL_ERROR], [REFILL_ERROR]))
+            self.assertRegex(' '.join(errors[1:]), '^' + NOT_COPIED.format(r'\d+') + '$')
+            self.assertFalse(result.completed)
+            self.assert_idle(sim)
+            self.assert_recovers(sim, ring=True)
+            self.assertEqual(sim.close(), 0)
+            rows = self.without_recovery(sim.output_rows())
+            began, over = map(int, re.search(r'held one bus access up from clock cycle (\d+) to (\d+)',
+                                             sim.stderr).groups())
+            # Every row up to the stop is the program's, on its clock cycle. While the server
+            # was away the FPGA ran the lap that was committed ahead of it, and halted at the
+            # sentinel behind it: no word of the lap before shows, nor anything else until the
+            # server was back and switched the LEDs off.
+            first, start, programmed = self.assert_program_rows(rows, program, complete=False)
+            begun = sum(start + row[0] <= began for row in programmed)  # blocks, two words each
+            self.assertGreater(begun, 32_766)
+            self.assertGreater(2 * (first - 1 - begun), 60_000)
+            self.assertLessEqual(2 * (first - 1 - begun), 65_536)
+            self.assertLess(first - 1, len(programmed) - 1000)
+            self.assertGreater(rows[first][0], over)
+            self.assertEqual(len(rows), first + 1)
+            self.assert_parked(rows, first, channels=())
 
     # --- Cancel ------------------------------------------------------------------------
 
