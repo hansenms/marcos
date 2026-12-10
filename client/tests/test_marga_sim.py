@@ -180,6 +180,13 @@ class SimulatedTimeLimitTests(unittest.TestCase):
             self.assertEqual(sim.close(), 0)
             self.assertEqual([led for _, led in sim.led_changes()], [5, 0])
 
+    def test_default_limit_leaves_room_for_the_native_smoke_program(self):
+        # NativeFixtureSmoke in test_tx_stream.py programs 28,835,374 ticks. The fixed limit
+        # that marga_sim used to have, 20 million cycles, cut that run short.
+        usage = run_outside_server('--help').stdout
+        default = int(re.search(r'--max-sim-cycles .*\(default (\d+)\)', usage)[1])
+        self.assertGreaterEqual(default, 2 * 28_835_374)
+
     def test_reaching_the_limit_is_an_error_in_every_reply(self):
         with simulator('--max-sim-cycles', '400000') as sim:
             for commands in ({'run_seq': self.PROGRAM}, {'regstatus': 0}):
