@@ -928,40 +928,36 @@ void hardware::init_mem(const char *emulated_mem_file) {
 // wait ends. Until then it executes at most the 65536 words of the instruction
 // memory (one per clock cycle) and then waits for at most 2^24 cycles.
 //
-// On the board the budgets are wall-clock time, so that they do not depend on
-// the speed of the bus. They hold for any FPGA clock of 68 MHz or more
-// (122.88 MHz: 0.53 ms for the memory, 137 ms for the longest WAIT).
-static const auto halt_run_budget = std::chrono::milliseconds(2);
-static const auto halt_wait_budget = std::chrono::milliseconds(250);
-#ifdef VERILATOR_BUILD
-// Simulated time passes only while the server accesses the bus, 2 clock cycles
-// or more per register read (4 in marga_model.cpp), so in simulation the
-// budgets must also be met in polls: more than 65536 / 2 and (2^24 + 65536) / 2.
-static const unsigned halt_run_min_polls = 40000, halt_wait_min_polls = 9000000;
-#else
-static const unsigned halt_run_min_polls = 0, halt_wait_min_polls = 0;
-#endif
+// The budgets are times on the time base of the FPGA (tx_stream_clock::fpga_ns()),
+// so that they do not depend on the speed of the bus. On the board that is the
+// monotonic clock, and the budgets hold for any FPGA clock of 68 MHz or more
+// (122.88 MHz: 0.53 ms for the memory, 137 ms for the longest WAIT). In
+// marga_sim it is simulated FPGA time, which passes only while the server
+// accesses the bus.
+static const std::uint64_t halt_run_budget_ns = 2000000;
+static const std::uint64_t halt_wait_budget_ns = 250000000;
 
 // Instruction that sends the FSM to HALT (mardecode.sv, INSTR_FINISH)
 static const uint32_t mar_instr_finish = 0x01000000;
 
 hardware::fsm_stop hardware::wait_fsm_stop() {
-	using clock = std::chrono::steady_clock;
-	const auto start = clock::now();
+	const std::uint64_t start = _tx_stream_clock->fpga_ns();
 	for (unsigned polls = 0;; ++polls) {
 		// Read the clock first: when a budget has run out, the state
 		// was read after it had passed.
-		const auto elapsed = clock::now() - start;
+		const std::uint64_t elapsed = _tx_stream_clock->fpga_ns() - start;
 		uint32_t state = rd32(_exec) >> 24;
 		if (state == MAR_STATE_HALT || state == MAR_STATE_IDLE) return fsm_stop::stopped;
 		// With the stop request asserted the FSM cannot return to RUN
 		// once it has left it. If it is still in RUN after it has had
 		// the time to execute the whole instruction memory, the
 		// memory holds no WAIT, TRIG or FINISH and never will stop it.
-		if (state == MAR_STATE_RUN && elapsed >= halt_run_budget && polls >= halt_run_min_polls) return fsm_stop::running;
-		if (elapsed >= halt_wait_budget && polls >= halt_wait_min_polls) return fsm_stop::timed_out;
+		if (state == MAR_STATE_RUN && elapsed >= halt_run_budget_ns) return fsm_stop::running;
+		if (elapsed >= halt_wait_budget_ns) return fsm_stop::timed_out;
 		// Now and then, see that the registers still answer: the stop
-		// request must read back (see halt()).
+		// request must read back (see halt()). A simulated FPGA that
+		// has stopped advancing also stops its clock, so this is what
+		// ends the wait there.
 		if ((polls & 0xffff) == 0xffff && rd32(_ctrl) != 0x2) return fsm_stop::timed_out;
 	}
 }

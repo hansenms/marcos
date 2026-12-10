@@ -64,8 +64,9 @@ struct rx_chunk {
 class hardware {
 public:
 	/// @param stream_clock time source for the TX streaming time
-	/// rules; null selects the monotonic clock (see
-	/// tx_stream_clock.hpp). Not owned.
+	/// rules and for the time halt() gives the FPGA to stop; null
+	/// selects the monotonic clock (see tx_stream_clock.hpp). Not
+	/// owned.
 	/// @param emulated_mem_file file that stands in for the
 	/// memory-mapped devices when not compiled for the ARM; null
 	/// selects the default path. Ignored on the ARM.

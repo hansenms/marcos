@@ -17,7 +17,8 @@
 ///
 /// - fpga_ns() is the time base on which the FPGA executes its
 ///   instructions. The refill deadline uses it: has the FPGA used up
-///   the execution time of the instructions committed to it?
+///   the execution time of the instructions committed to it? So does
+///   hardware::halt(), for the time it gives the FPGA to stop.
 /// - host_ns() is the time base of the machine that feeds the run.
 ///   The host-activity lease uses it: has the host been silent for
 ///   too long?
