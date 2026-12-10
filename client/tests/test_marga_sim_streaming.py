@@ -1194,6 +1194,31 @@ class ReceiveFlushTests(StreamingTestCase):
                 self.assertEqual(sum(pairs_by_chunk(chunks, 'rx1_i')), pairs[1])
                 self.assertEqual(sim.close(), 0)
 
+    # --- One receiver ------------------------------------------------------------------------
+
+    def test_pairs_of_receiver_1_alone_are_flushed(self):
+        # Pairs are waiting when either receiver has some. Two windows of 68 pairs on
+        # receiver 1 with receiver 0 off, 400,000 clock cycles apart: with an interval of
+        # 1 ms each window leaves in a chunk of its own, which has no entry for receiver 0.
+        # (A server that looked at receiver 0 only would send both when the run has ended.)
+        window, gap = 13_600, 400_000
+        rx1_on = RX_RELEASED | 0x200
+        program = [*receivers(), output(8, 0x4321), output(16, rx1_on), wait(window - 4), output(16, RX_RELEASED),
+                   wait(gap), output(16, rx1_on), wait(window - 4), output(16, RX_RELEASED), wait(gap),
+                   output(8, 0), FINISH]
+        per_window = window // RX_RATES_SET[1]
+        for ring in (False, True):
+            with self.subTest(ring=ring), simulator(TX_STREAMING, RX_FLUSH, '1') as sim:
+                chunks = []
+                result = self.stream(sim, program, ring=ring, expected_pairs=(0, 2 * per_window),
+                                     on_rx=lambda index, samples: chunks.append(samples))
+                self.assert_quiet(result)
+                self.assertEqual([sorted(chunk) for chunk in chunks], [['rx1_i', 'rx1_q']] * 2)
+                self.assertEqual(pairs_by_chunk(chunks, 'rx1_q'), [per_window] * 2)
+                self.assertEqual(self.flush_info(result), (1, 2))
+                self.assertEqual({value >> 16 for value in all_samples(chunks)['rx1_q']}, {0x4321})
+                self.assertEqual(sim.close(), 0)
+
     # --- Dense receive data ------------------------------------------------------------------
 
     def test_dense_receive_data_still_fills_its_chunks(self):
