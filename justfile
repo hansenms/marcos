@@ -2,6 +2,11 @@ set shell := ['bash', '-ceuo', 'pipefail']
 
 marga_build_dir := "marga/build"
 
+# A second marga_sim, built with a TX streaming staging ring of 131,072
+# words instead of 1,048,576 (the size the native fixture also tests with),
+# so that a test can take TXS2 beyond one ring with a short program.
+marga_small_ring_build_dir := "marga/build-small-ring"
+
 # Cross-compiled marcos_server build tree. Sits directly under
 # `server/src/` (next to CMakeLists.txt)
 marcos_server_build_dir := "server/src/build"
@@ -70,7 +75,7 @@ configure-marga-sim:
 
 [group('Marga Sim')]
 @clean-marga-sim:
-    rm -rf {{marga_build_dir}}
+    rm -rf {{marga_build_dir}} {{marga_small_ring_build_dir}}
 
 [group('Marga Sim')]
 build-marga-sim:
@@ -84,6 +89,22 @@ build-marga-sim:
     {{ marga_build_env }}
 
     cmake --build {{marga_build_dir}}
+
+# Build marga_sim with the small TX streaming staging ring (see above).
+[group('Marga Sim')]
+build-marga-sim-small-ring:
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    {{ marga_build_env }}
+    export CXXFLAGS="-DMARCOS_TX_STREAM_RING_WORDS=131072 ${CXXFLAGS}"
+
+    if [ ! -f "{{marga_small_ring_build_dir}}/build.ninja" ]; then
+        mkdir -p {{marga_small_ring_build_dir}}
+        (cd {{marga_small_ring_build_dir}} && cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DVERILATOR_THREADS=1 ../src)
+    fi
+
+    cmake --build {{marga_small_ring_build_dir}}
 
 
 ########################################
@@ -101,6 +122,20 @@ test-marga-sim *args: build-marga-sim
 
     cd client/tests
     python -m unittest test_marga_model test_marga_sim {{args}}
+
+# TX streaming (TXS1 and TXS2) against the marga Verilator simulator. Every
+# test starts its own marga_sim with --experimental-tx-streaming-gpa-fhdo on
+# a port chosen by the system, and checks the simulator's output log. One
+# test uses the simulator with the small staging ring.
+#
+# `args` are forwarded to `python -m unittest`.
+[group('Tests')]
+test-marga-sim-streaming *args: build-marga-sim build-marga-sim-small-ring
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    cd client/tests
+    python -m unittest test_marga_sim_streaming {{args}}
 
 # Client-side unit tests that need neither the simulator nor a Red Pitaya.
 # test_tx_stream uses socket pairs and skips its one test of the native

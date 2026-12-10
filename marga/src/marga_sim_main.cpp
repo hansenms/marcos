@@ -75,6 +75,9 @@ static void usage(std::ostream &out) {
 	    << " (default /tmp/marcos_server_mem)\n"
 	    << "  --max-sim-cycles N         simulated-time limit in clock cycles; 0 removes it"
 	    << " (default " << marga_model::DEFAULT_MAX_CYCLES << ")\n"
+	    << "  --stall-at CYCLE           clock cycle from which the next bus access of the server is held up (default 0)\n"
+	    << "  --stall-cycles N           clock cycles that this one access is held up while the FPGA model runs on:"
+	    << " a server that is off the bus for that long (default 0: never)\n"
 	    << "The \"Listening on\" line on stderr reports the address and port in use.\n"
 	    << "Exit status 3: the simulated-time limit was reached.\n";
 }
@@ -82,7 +85,7 @@ static void usage(std::ostream &out) {
 int main(int argc, char *argv[]) {
 	bool tx_stream = false;
 	unsigned long long max_request_mib = iface::default_max_request_mib, port = 11111;
-	unsigned long long max_cycles = marga_model::DEFAULT_MAX_CYCLES;
+	unsigned long long max_cycles = marga_model::DEFAULT_MAX_CYCLES, stall_at = 0, stall_cycles = 0;
 	const char *listen_address = "127.0.0.1", *mem_file = nullptr;
 	// Everything that is not an option goes to the model (dump type and paths), as before.
 	std::vector<char *> model_args{argv[0]};
@@ -108,6 +111,16 @@ int main(int argc, char *argv[]) {
 				std::cerr << "Use --max-sim-cycles with an integer from 0 (no limit) to 10^15.\n";
 				return 2;
 			}
+		} else if (arg == "--stall-at" && has_value) {
+			if (!parse_number(argv[++i], 0, 1000000000000000ull, stall_at)) {
+				std::cerr << "Use --stall-at with a clock cycle from 0 to 10^15.\n";
+				return 2;
+			}
+		} else if (arg == "--stall-cycles" && has_value) {
+			if (!parse_number(argv[++i], 0, 1000000000000000ull, stall_cycles)) {
+				std::cerr << "Use --stall-cycles with an integer from 0 (no stall) to 10^15.\n";
+				return 2;
+			}
 		} else if (arg == "--listen" && has_value) {
 			listen_address = argv[++i];
 		} else if (arg == "--mem-file" && has_value) {
@@ -129,6 +142,7 @@ int main(int argc, char *argv[]) {
 	sim_stream_clock stream_clock;
 	try {
 		mm = new marga_model(int(model_args.size()), model_args.data(), max_cycles);
+		mm->stall(stall_at, stall_cycles);
 		hw = new hardware(tx_stream, &stream_clock, mem_file);
 	} catch (const std::runtime_error &error) {
 		// An output or memory file that cannot be opened.

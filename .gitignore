@@ -181,6 +181,10 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+# marga_sim with the small TX streaming staging ring
+# (see justfile: build-marga-sim-small-ring)
+/marga/build-small-ring/
+
 # marcos_server cross-compile + release staging outputs
 # (see justfile: build-marcos-server-executable, package-marcos-server)
 /server/src/build/

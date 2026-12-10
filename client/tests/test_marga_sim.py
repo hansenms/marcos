@@ -125,10 +125,10 @@ class Simulator:
 
 
 @contextmanager
-def simulator(*options, private=True):
+def simulator(*options, private=True, binary=MARGA_SIM):
     with TemporaryDirectory(prefix='marga-sim-test-') as scratch:
         directory = Path(scratch)
-        arguments = [str(MARGA_SIM), *options]
+        arguments = [str(binary), *options]
         if private:
             (directory / 'mem').write_bytes(bytes(129 * 4096))
             arguments += ['--port', '0', '--mem-file', str(directory / 'mem')]
@@ -193,11 +193,11 @@ class EndpointTests(unittest.TestCase):
         result = run_outside_server('--help')
         self.assertEqual(result.returncode, 0)
         for option in (TX_STREAMING, '--max-request-mib', '--listen', '--port', '--mem-file',
-                       '--max-sim-cycles'):
+                       '--max-sim-cycles', '--stall-at', '--stall-cycles'):
             self.assertIn(option, result.stdout)
         for options in (['--no-such-option'], ['--port'], ['--port', '65536'], ['--port', 'x'],
                         ['--max-request-mib', '31'], ['--max-request-mib', '161'],
-                        ['--max-sim-cycles', '-1']):
+                        ['--max-sim-cycles', '-1'], ['--stall-at', 'x'], ['--stall-cycles', '-1']):
             result = run_outside_server(*options)
             self.assertEqual(result.returncode, 2, options)
             self.assertNotRegex(result.stderr, r'Listening on [0-9.]+:\d+', options)

@@ -62,6 +62,12 @@ the server's `--experimental-tx-streaming-gpa-fhdo` and `--max-request-mib`
 options, so both TX streaming protocols can run against the RTL. TX streaming
 is off unless the flag is given, as on the server. `just test-marga-sim` runs
 `client/tests/test_marga_sim.py` after the whole-upload tests.
+`just test-marga-sim-streaming` runs the TX streaming suite,
+`client/tests/test_marga_sim_streaming.py`: both protocols through the Python
+client, checked in the simulator's output log on the clock cycle. For the one
+test that takes TXS2 beyond its ARM staging ring, the recipe also builds a
+second simulator with a ring of 131,072 words in `marga/build-small-ring`
+(`just build-marga-sim-small-ring`).
 
 The server measures its TX streaming time rules on two time bases
 (`server/src/tx_stream_clock.hpp`). On the board both are the monotonic
@@ -83,10 +89,19 @@ Further `marga_sim` options, for running a private instance next to others:
 | `--port PORT` | TCP port. Default 11111. With 0 the system chooses a free port; the `Listening on` line on stderr reports it. |
 | `--mem-file PATH` | Existing 516 KiB file that stands in for the device memory. Default `/tmp/marcos_server_mem`. |
 | `--max-sim-cycles N` | Simulated-time limit in clock cycles. Default 100,000,000 (0.81 s of FPGA time); 0 removes it. |
+| `--stall-cycles N` | Hold one bus access of the server up for N clock cycles while the FPGA model runs on. Default 0: never. |
+| `--stall-at CYCLE` | The access held up is the first one at or after this clock cycle. Default 0. |
 
 When the simulated-time limit is reached the model stops. `marga_sim` reports
 it once on stderr, registers read as zero from then on, every reply carries
 an error that names the limit, and the exit status is 3.
+
+A server that stalls costs no simulated time, because the model advances only
+inside bus accesses. `--stall-cycles` makes one access take that long instead:
+to the FPGA, a server that is off the bus. `marga_sim` reports the clock
+cycles of the stall on stderr. With a refill withheld and a stall across the
+end of the committed instructions, the FPGA runs into the FINISH sentinel by
+itself; without a stall the server always stops it first.
 
 ## Circular ARM ingress (TXS2)
 

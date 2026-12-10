@@ -235,9 +235,19 @@ int marga_model::tick() {
 	}
 }
 
+void marga_model::run_stall() {
+	if (!_stall_cycles || cycles() < _stall_at) return;
+	const vluint64_t begin = cycles(), end = main_time + 10 * _stall_cycles;
+	_stall_cycles = 0; // once
+	while (main_time < end && !tick()) {}
+	fprintf(stderr, "marga_sim: held one bus access up from clock cycle %llu to %llu (--stall-cycles).\n",
+	        (unsigned long long)begin, (unsigned long long)cycles());
+}
+
 uint32_t marga_model::rd32(uint32_t addr) {
 	static const unsigned READ_TICKS_SLOW = 10000;
 
+	run_stall();
 	if (tick()) return 0; // stopped at the simulated-time limit
 
 	vmm->s0_axi_arvalid = 1;
@@ -281,6 +291,7 @@ uint32_t marga_model::rd32(uint32_t addr) {
 void marga_model::wr32(uint32_t addr, uint32_t data) {
 	static const unsigned WRITE_TICKS_SLOW = 10000;
 
+	run_stall();
 	if (tick()) return; // stopped at the simulated-time limit
 
 	vmm->s0_axi_wdata = data;

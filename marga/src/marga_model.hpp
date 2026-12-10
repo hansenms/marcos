@@ -28,6 +28,17 @@ public:
 	/// Clock cycles simulated so far
 	vluint64_t cycles() const;
 
+	/// Let the model run on by itself, once: inside the first bus
+	/// access at or after clock cycle @p at, @p cycles further clock
+	/// cycles pass before the access is carried out. To the FPGA this
+	/// is a server that stays off the bus for that long. Otherwise the
+	/// model advances only inside bus accesses, and a server that
+	/// stalls costs no simulated time.
+	void stall(vluint64_t at, vluint64_t cycles) {
+		_stall_at = at;
+		_stall_cycles = cycles;
+	}
+
 	/// Null while the model can advance. Once the simulated-time
 	/// limit has stopped it: the reason, for the reply to the
 	/// client. From then on rd32() returns 0 and wr32() does nothing.
@@ -40,6 +51,8 @@ public:
 	void wr32(uint32_t mar_addr, uint32_t data);
 private:
 	std::string _failure;
+	vluint64_t _stall_at = 0, _stall_cycles = 0;
+	void run_stall();
 };
 
 #endif
