@@ -64,7 +64,10 @@ is off unless the flag is given, as on the server. `just test-marga-sim` runs
 `client/tests/test_marga_sim.py` after the whole-upload tests.
 `just test-marga-sim-streaming` runs the TX streaming suite,
 `client/tests/test_marga_sim_streaming.py`: both protocols through the Python
-client, checked in the simulator's output log on the clock cycle.
+client, checked in the simulator's output log on the clock cycle. For the one
+test that takes TXS2 beyond its ARM staging ring, the recipe also builds a
+second simulator with a ring of 131,072 words in `marga/build-small-ring`
+(`just build-marga-sim-small-ring`).
 
 The server measures its TX streaming time rules on two time bases
 (`server/src/tx_stream_clock.hpp`). On the board both are the monotonic

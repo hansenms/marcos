@@ -333,6 +333,43 @@ class CompleteProgramTests(StreamingTestCase):
                 self.assertEqual(tuple(programmed[-1][FHDO]), GRADIENTS)
                 self.assert_parked(rows, behind, after=rows[behind - 1][0])
 
+    # marga_sim built with a staging ring of 131,072 words (just build-marga-sim-small-ring).
+    SMALL_RING_SIM = MARGA_SIM.parents[1] / 'build-small-ring' / 'marga_sim'
+
+    @unittest.skipUnless(SMALL_RING_SIM.exists(), f'{SMALL_RING_SIM} is not built')
+    def test_program_of_more_than_two_staging_rings(self):
+        # TXS2 keeps what the host has sent in a ring on the ARM and grants credit as the FPGA
+        # frees it. 306,002 words go 2.3 times around a ring of 131,072 and 4.7 times around
+        # the instruction memory. After the first lap of the memory the program runs at 8.5
+        # clock cycles per word, the two no-operation words of each block included.
+        slow, fast = [190] * 32_766, [28] * 60_000
+        program = [word for block, ticks in enumerate(slow) for word in (leds(block % 255 + 1), wait(ticks))]
+        program += [word for block, ticks in enumerate(fast) for word in (leds(block % 255 + 1), wait(ticks), 0, 0)]
+        program += [leds(0), FINISH]
+        startup, piece = 66_000, 5_000
+        tail = [pack(program[at:at + piece]) for at in range(startup, len(program), piece)]
+        with simulator(TX_STREAMING, binary=self.SMALL_RING_SIM) as sim:
+            with sim.connect() as sock:
+                ring_words = query_tx_stream(sock, prefer_ring=True).buffer_words
+            self.assertEqual(ring_words, 131_072)
+            self.assertGreater(len(program), 2 * ring_words)
+            result = self.stream(sim, program[:startup], ring=True, tail=iter(tail), capacity_words=len(program),
+                                 expected_pairs=(0, 0))
+            self.assert_completed(result)
+            # The ring was full, to within the piece that did not fit, and credit went out as
+            # the FPGA emptied it.
+            peak, credits = map(int, re.search(r'TXS2 ARM peak buffered words: (\d+), credit updates sent: (\d+)',
+                                               ' '.join(result.status['infos'])).groups())
+            self.assertGreater(peak, ring_words - piece)
+            self.assertLessEqual(peak, ring_words)
+            self.assertGreaterEqual(credits, (len(program) - ring_words) // 16_384)
+            self.assert_idle(sim)
+            self.assertEqual(sim.close(), 0)
+            rows = sim.output_rows()
+            behind, _, programmed = self.assert_program_rows(rows, program)
+            self.assertEqual(len(programmed), 92_767)
+            self.assertEqual(len(rows), behind)
+
     def test_program_of_more_than_two_laps_in_frames(self):
         # 140,002 words through an instruction memory of 65,536: 2.14 laps. The first lap
         # holds the execution time that the server wants in the FPGA before it starts; the

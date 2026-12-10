@@ -125,10 +125,10 @@ class Simulator:
 
 
 @contextmanager
-def simulator(*options, private=True):
+def simulator(*options, private=True, binary=MARGA_SIM):
     with TemporaryDirectory(prefix='marga-sim-test-') as scratch:
         directory = Path(scratch)
-        arguments = [str(MARGA_SIM), *options]
+        arguments = [str(binary), *options]
         if private:
             (directory / 'mem').write_bytes(bytes(129 * 4096))
             arguments += ['--port', '0', '--mem-file', str(directory / 'mem')]
