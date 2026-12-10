@@ -54,6 +54,24 @@ def _grad_clk_period_us(fpga_clk_freq_MHz):
     return 1 / fpga_clk_freq_MHz
 
 
+def float_values(values):
+    """Integer, boolean and half-precision numpy values as double
+    precision; anything else is returned unchanged.
+
+    The float-to-DAC conversions call this on their input before they
+    do any arithmetic. numpy computes in the data type of the array:
+    as int16, 2 * 32767 wraps around to -2, as uint8, 255 + 1 is 0, and
+    in half precision 32767 becomes 32768 and 131071.49 becomes
+    infinity. The resulting code can look valid to check_dac_codes().
+    The values -1, 0 and 1 are exact in every one of these types, so
+    converting them does not change how valid input is encoded.
+    """
+    if isinstance(values, (np.ndarray, np.generic)) and (
+            values.dtype.kind in 'biu' or (values.dtype.kind == 'f' and values.dtype.itemsize < 4)):
+        return values.astype(np.float64)
+    return values
+
+
 def check_dac_codes(codes, code_min, code_max, values, name, times=None, requested=None):
     """Refuse output values that a DAC cannot encode.
 
@@ -81,11 +99,14 @@ def check_dac_codes(codes, code_min, code_max, values, name, times=None, request
     codes = np.asarray(codes)
     if codes.size == 0:
         return
+    # compare in double precision: numpy would round a plain Python number to the data type of codes first,
+    # and in half precision 32767 is 32768 and 65535 is infinity
+    lo, hi = np.float64(code_min), np.float64(code_max)
     # min() and max() propagate NaN, so these two passes over the data also catch NaN and infinities
-    if code_min <= codes.min() and codes.max() <= code_max:
+    if lo <= codes.min() and codes.max() <= hi:
         return
 
-    bad = np.flatnonzero( ~((codes >= code_min) & (codes <= code_max)) )
+    bad = np.flatnonzero( ~((codes >= lo) & (codes <= hi)) )
     k = bad[0]
     code = codes.flat[k]
 
@@ -243,7 +264,7 @@ class OCRA1:
         Raises ValueError if a (calibrated) value is outside that range, NaN or infinite.
         name, times: the user's label and event times (us) for the channel; only used in the error message."""
         cv = self.cal_values[channel]
-        gd_cal = grad_data * cv[0] + cv[1] # calibration
+        gd_cal = float_values(grad_data) * cv[0] + cv[1] # calibration
         codes = np.round(131071.49 * gd_cal)
         # The 18-bit mask below hides any overflow: unchecked, +1.2 came out as -0.8 and 1.000001 as negative full scale
         check_dac_codes(codes, -131071, 131071, gd_cal,
@@ -596,6 +617,7 @@ class GPAFHDO:
         # cal: apply calibration or not
         # Not 2's complement - 0x0 word is ~0V (-10A), 0xffff is ~+5V (+10A)
         # gr_dacbits_cal = self.calculate_corrected_dac_code(channel,gr_dacbits)
+        grad_vals = float_values(grad_vals)
         if cal:
             grad_vals_cal = self.apply_cal(grad_vals, channel)
         else:

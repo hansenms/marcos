@@ -191,7 +191,7 @@ class TxRealTest(RangeCheckCase):
 
     def test_integer_valued_arrays(self):
         self.assertEqual(self.convert('tx0_i', np.array([1, 0, -1])).tolist(), [0x7fff, 0x0000, 0x8001])
-        self.assert_refused(lambda: self.convert('tx0_i', np.array([1, 2])), "value 2 at index 1")
+        self.assert_refused(lambda: self.convert('tx0_i', np.array([1, 2])), "value 2.0 at index 1")
 
     def test_float32_arrays(self):
         v = exact_values(70000).astype(np.float32)
@@ -373,7 +373,7 @@ class GradTestMixin:
 
     def test_integer_valued_and_float32_arrays(self):
         self.assertEqual(self.convert('grad_vx', np.array([1, -1, 0])).tolist(), self.words(0, [self.code_plus, self.code_minus, self.code_zero]))
-        self.assert_refused(lambda: self.convert('grad_vx', np.array([1, 2])), "value 2 at index 1")
+        self.assert_refused(lambda: self.convert('grad_vx', np.array([1, 2])), "value 2.0 at index 1")
         v = exact_values(70000).astype(np.float32)
         self.assertTrue(np.array_equal(self.convert('grad_vx', v), self.legacy(v, 0)))
 
@@ -497,6 +497,110 @@ class GpaFhdoTest(GradTestMixin, RangeCheckCase):
         self.assert_refused(lambda: g.calibrate(channels=[0], max_current=10, num_calibration_points=5, averages=1),
                             "GPA-FHDO channel 0", "value -1.6 at index 0")
         self.assertEqual(sent, [])
+
+
+class ArrayTypeTest(RangeCheckCase):
+    """The checks must hold whatever the data type of the user's array.
+    numpy computes in the type of the array, so without care the
+    conversion arithmetic itself wraps around or overflows before the
+    range check sees the code: as int16, 2 * 32767 is -2; in half
+    precision 32767 becomes 32768 and 131071.49 becomes infinity."""
+
+    SIGNED = (np.int8, np.int16, np.int32, np.int64)
+    UNSIGNED = (np.uint8, np.uint16, np.uint32, np.uint64, np.bool_)
+    # key, experiment attribute, encoding of [+1, 0, -1]
+    OUTPUTS = (('tx0_i', 'eo', [0x7fff, 0x0000, 0x8001]),
+               ('grad_vx', 'eo', [0x1ffff, 0x00000, 0x20001]),
+               ('grad_vx', 'ef', [0x8ffff, 0x88000, 0x80000]))
+
+    def setUp(self):
+        super().setUp()
+        self.eo = offline_experiment(GradBoard.OCRA1)
+        self.ef = offline_experiment(GradBoard.GPA_FHDO)
+
+    def convert(self, e, key, vals):
+        vals = np.asarray(vals)
+        (_, valbin), = getattr(self, e).flo2int({key: (10.0 * np.arange(vals.size), vals)}).values()
+        return valbin
+
+    def test_integer_arrays_at_full_scale(self):
+        for key, e, words in self.OUTPUTS:
+            for dtype in self.SIGNED:
+                with self.subTest(key=key, board=e, dtype=dtype.__name__):
+                    self.assertEqual(self.convert(e, key, np.array([1, 0, -1], dtype=dtype)).tolist(), words)
+            for dtype in self.UNSIGNED:
+                with self.subTest(key=key, board=e, dtype=dtype.__name__):
+                    self.assertEqual(self.convert(e, key, np.array([1, 0], dtype=dtype)).tolist(), words[:2])
+
+    def test_integer_arrays_out_of_range(self):
+        cases = [(dtype, 2) for dtype in self.SIGNED + self.UNSIGNED[:4]]
+        cases += [(dtype, -2) for dtype in self.SIGNED]
+        # values whose product with the scale used to wrap around to a valid code in the array's own type:
+        # int16 2 and 16384 came out on TX as codes -2 and -16384, int32 131076 as code -4
+        cases += [(np.int16, 16384), (np.int16, -32768), (np.int32, 131076), (np.int64, 2**49),
+                  # ... and whose sum with the GPA-FHDO offset wrapped to code 0, negative full scale
+                  (np.uint8, 255), (np.uint16, 65535), (np.uint32, 2**32 - 1), (np.uint64, 2**64 - 1), (np.int8, 127), (np.int8, -128)]
+        for key, e, _ in self.OUTPUTS:
+            for dtype, bad in cases:
+                with self.subTest(key=key, board=e, dtype=dtype.__name__, bad=bad):
+                    self.assert_refused(lambda: self.convert(e, key, np.array([0, bad], dtype=dtype)), key, "at index 1")
+
+    def test_narrow_integers_with_an_integer_calibration(self):
+        self.eo.gradb.cal_values[0] = (2, 0) # int8 -128 * 2 used to wrap to 0
+        self.assert_refused(lambda: self.convert('eo', 'grad_vx', np.array([0, -128], dtype=np.int8)), "(-128 before calibration) at index 1")
+        self.assertEqual(self.convert('eo', 'grad_vx', np.array([0.5, 0, -0.5])).tolist(), [0x1ffff, 0x00000, 0x20001])
+
+    def test_half_precision_encodes_like_double_precision(self):
+        every = np.arange(65536, dtype=np.uint16).view(np.float16)
+        every = every[np.isfinite(every)]
+        every = every[np.abs(every) <= 1] # all 30722 half-precision numbers in [-1, 1]
+        v = np.concatenate([np.array([1, -1, 0], dtype=np.float16), every])
+        for key, e, words in self.OUTPUTS:
+            with self.subTest(key=key, board=e):
+                got = self.convert(e, key, v)
+                self.assertEqual(got[:3].tolist(), [words[0], words[2], words[1]])
+                self.assertTrue(np.array_equal(got, self.convert(e, key, v.astype(np.float64))))
+        # the parts of a single-precision complex array, and a half-precision array under a complex key
+        t = 10.0 * np.arange(v.size)
+        d = self.eo.flo2int({'tx0': (t[:2], np.array([1 - 1j, -1 + 0.5j], dtype=np.complex64)), 'tx1': (t, v)})
+        self.assertEqual([d[k][1].tolist() for k in ('tx0_i', 'tx0_q')], [[0x7fff, 0x8001], [0x8001, 0x4000]])
+        self.assertEqual(d['tx1_i'][1][:3].tolist(), [0x7fff, 0x8001, 0x0000])
+        self.assertTrue(np.array_equal(d['tx1_i'][1], self.eo.flo2int({'tx1': (t, v.astype(np.float64))})['tx1_i'][1]))
+        self.assertEqual(d['tx1_q'][1].tolist(), [0])
+
+    def test_half_precision_out_of_range(self):
+        for key, e, _ in self.OUTPUTS:
+            for bad in (1.5, -1.5, 1.001, -1.001, 60000.0):
+                with self.subTest(key=key, board=e, bad=bad):
+                    self.assert_refused(lambda: self.convert(e, key, np.array([0.5, bad], dtype=np.float16)), key, "at index 1", "outside the allowed range")
+            for bad in (np.nan, np.inf, -np.inf):
+                with self.subTest(key=key, board=e, bad=bad):
+                    self.assert_refused(lambda: self.convert(e, key, np.array([0.5, bad], dtype=np.float16)), key, "at index 1", "not a finite number")
+
+    def test_scalars_of_any_type(self):
+        for g, plus, zero in ((gb.OCRA1(lambda d: None), 0x1ffff, 0), (gb.GPAFHDO(lambda d: None), 0x8ffff, 0x88000)):
+            for one in (1, 1.0, True, np.int8(1), np.uint8(1), np.float16(1), np.float32(1), np.float64(1)):
+                with self.subTest(board=type(g).__name__, type=type(one).__name__):
+                    self.assertEqual(int(g.float2bin(one)), plus)
+                    self.assertEqual(int(g.float2bin(one - one)), zero)
+            for bad in (2, np.int8(2), np.uint8(255), np.float16(1.5), np.float16(np.inf)):
+                with self.subTest(board=type(g).__name__, bad=repr(bad)):
+                    self.assert_refused(lambda: g.float2bin(bad))
+
+    def test_limits_are_not_rounded_to_the_type_of_the_codes(self):
+        # in half precision the limits 32767, 65535 and 131071 are 32768, infinity and infinity
+        def f16(*codes):
+            return np.array(codes, dtype=np.float16)
+
+        gb.check_dac_codes(f16(0, 32736, -32736), -32767, 32767, f16(0, 1, -1), "test")
+        self.assert_refused(lambda: gb.check_dac_codes(f16(0, 32768), -32767, 32767, f16(0, 1), "test"), "DAC code 32768")
+        self.assert_refused(lambda: gb.check_dac_codes(f16(0, -32768), -32767, 32767, f16(0, -1), "test"), "DAC code -32768")
+        self.assert_refused(lambda: gb.check_dac_codes(f16(0, np.inf), 0, 0xffff, f16(0, 1), "test"), "not a finite number")
+        self.assert_refused(lambda: gb.check_dac_codes(f16(np.inf, np.inf), -131071, 131071, f16(1, 1), "test"), "2 of 2 values")
+        self.assert_refused(lambda: gb.check_dac_codes(f16(-np.inf), -131071, 131071, f16(-1), "test"), "not a finite number")
+        # integer codes
+        gb.check_dac_codes(np.array([0, 65535]), 0, 0xffff, np.array([-1, 1]), "test")
+        self.assert_refused(lambda: gb.check_dac_codes(np.array([0, 65536]), 0, 0xffff, np.array([-1, 1]), "test"), "DAC code 65536")
 
 
 ## Regression: valid sequences must compile to the machine code that

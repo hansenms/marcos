@@ -220,6 +220,7 @@ class Experiment:
         def tx_real(times, farr, name):
             """ times: float time array and name: channel label, both only for the error message
             farr: float array, [-1, 1], encoded as 16-bit 2's complement codes -32767 to 32767 """
+            farr = gb.float_values(farr)
             codes = np.round(32767 * farr)
             # the int16 cast below would wrap an out-of-range value (1.2 came out as -0.8), so refuse it first
             gb.check_dac_codes(codes, -32767, 32767, farr, name, times)
