@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 
 #include "iface.hpp"
+#include "tx_stream_clock.hpp"
 
 #ifndef MARCOS_TX_STREAM_RING_WORDS
 #define MARCOS_TX_STREAM_RING_WORDS (1024 * 1024)
@@ -36,7 +37,9 @@ public:
         0x00088000, 0x00098000, 0x000a8000, 0x000b8000
     };
 
-    explicit tx_stream_ingress(int socket) : fd(socket) {}
+    // The host-activity lease is measured on stream_clock.host_ns(). The handshake
+    // and drain time-outs are waits on the socket and stay on the monotonic clock.
+    tx_stream_ingress(int socket, tx_stream_clock &stream_clock) : fd(socket), stream_clock(stream_clock) {}
 
     void admit() {
         std::array<char, 44> begin{};
@@ -61,7 +64,7 @@ public:
         ticks[0] = 0;
         if (ring) advertise_credit(initial_credit());
         const auto began = clock::now();
-        last_frame = began;
+        last_frame = stream_clock.host_ns();
         while (staged < admission && !failure) {
             wait_input(began);
             poll_frame();
@@ -95,7 +98,7 @@ public:
         if (std::memcmp(start.data() + 4, run_id.data(), run_id.size()))
             throw std::runtime_error("TX streaming Start token did not match Ready");
         starting = false;
-        last_frame = clock::now();
+        last_frame = stream_clock.host_ns();
     }
 
     const char *data() const { return words.get(); }
@@ -132,7 +135,7 @@ public:
     // frame advances neither the staged frontier nor the liveness lease.
     void poll_frame() {
         if (failure) return;
-        if (clock::now() - last_frame >= lease) {
+        if (stream_clock.host_ns() - last_frame >= std::uint64_t(std::chrono::nanoseconds(lease).count())) {
             failure = "TX streaming host activity timed out";
             return;
         }
@@ -236,6 +239,7 @@ private:
     static constexpr auto lease = std::chrono::seconds(3);
     static constexpr auto handshake_time = std::chrono::seconds(10);
     int fd;
+    tx_stream_clock &stream_clock;
     std::array<char, 16> run_id{};
     std::array<char, 12> header{};
     std::unique_ptr<char[]> words;
@@ -246,7 +250,7 @@ private:
     std::size_t header_used = 0, payload_used = 0;
     const char *failure = nullptr;
     bool is_final = false, starting = true, ring = false;
-    clock::time_point last_frame{};
+    std::uint64_t last_frame = 0; // stream_clock.host_ns() at the last complete frame
 
     void record_occupancy() {
         if (ring) peak_buffered = std::max(peak_buffered, staged - reclaimed);
@@ -289,7 +293,7 @@ private:
 
     void complete_frame() {
         header_used = payload_used = 0;
-        last_frame = clock::now();
+        last_frame = stream_clock.host_ns();
     }
 
     void wait_input(clock::time_point begin) const {
@@ -337,6 +341,7 @@ private:
 // Conservative bound from the committed prefix, independent of how much
 // validated input is waiting in ARM RAM. Once armed, the sentinel remains
 // the hardware fallback if the server misses its polling budget.
+// All times are tx_stream_clock::fpga_ns() values.
 class tx_stream_refill_deadline {
 public:
     explicit tx_stream_refill_deadline(const tx_stream_ingress *input) : input(input) {}

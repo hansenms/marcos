@@ -274,7 +274,7 @@ void iface::init(unsigned port) {
 
 // Preserve the established MaRCoS Rx and terminal reply formats for TX streaming.
 static void serve_tx_stream(int fd) {
-	tx_stream_ingress input(fd);
+	tx_stream_ingress input(fd, hw->tx_stream_time());
 	try {
 		const timeval limit{5, 0};
 		if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0)

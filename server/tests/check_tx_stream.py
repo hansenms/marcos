@@ -819,9 +819,8 @@ int main(int argc, char *argv[]) {
         }
 
 \t\t// initially fill the marga memory''')
-    substitute(hardware, '''return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-\t\t\t\tstd::chrono::steady_clock::now().time_since_epoch()).count());''',
-               'return (::mm->ticks * 3125) / 384;')
+    # The refill deadline follows model time. The host-activity lease stays on the wall clock.
+    substitute(hardware, 'return _tx_stream_clock->fpga_ns();', 'return (::mm->ticks * 3125) / 384;')
     substitute(hardware, '\t\t\t\ttx_stream->poll_frame();', '''                if (!tx_stream->finalized() && tx_stream->available() == mem_offset && execution_loops % 16 == 0) {
                     pollfd input{tx_stream->fixture_fd(), POLLIN, 0};
                     (void)poll(&input, 1, 1);

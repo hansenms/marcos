@@ -18,7 +18,9 @@ extern marga_model *mm;
 // #define debug_printf(...) printf(__VA_ARGS__)
 #define debug_printf(...)
 
-hardware::hardware(bool enable_tx_stream) : _tx_stream_enabled(enable_tx_stream) {
+hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock) :
+    _tx_stream_enabled(enable_tx_stream),
+    _tx_stream_clock(stream_clock ? stream_clock : &_wall_clock) {
 	init_mem();
 }
 
@@ -402,10 +404,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			                                  std::ref(pending_credit));
 		}
 
-		const auto now = [] {
-			return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count());
-		};
+		// The refill deadline is measured on the time base of the FPGA.
+		const auto now = [this] { return _tx_stream_clock->fpga_ns(); };
 		// Start the FPGA only after all of the prefill MMIO writes are fenced.
 		if (tx_stream) deadline.arm(now());
 		wr32(_ctrl, 0x1);
