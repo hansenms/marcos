@@ -199,7 +199,14 @@ class Experiment:
 
     def flo2int(self, seq_dict):
         """Convert a floating-point sequence dictionary to an integer binary
-        dictionary"""
+        dictionary
+
+        TX and gradient values are in units of full scale, [-1, 1]; for
+        the complex 'tx0' and 'tx1' keys the limit applies to the real
+        and imaginary parts separately, because I and Q each have their
+        own 16-bit DAC word. A value outside the range, NaN or infinity
+        raises ValueError and nothing is converted; values are never
+        clipped."""
 
         intdict = {}
 
@@ -208,31 +215,38 @@ class Experiment:
             """ farr: float array, times in us units; [0, inf) """
             return np.round(self._config.fpga_clk_freq_MHz * farr).astype(np.int64) # negative values will get rejected at a later stage
 
-        def tx_real(farr):
-            """ farr: float array, [-1, 1] """
-            return np.round(32767 * farr).astype(np.int16).view(np.uint16)
+        def tx_real(times, farr, name):
+            """ times: float time array and name: channel label, both only for the error message
+            farr: float array, [-1, 1], encoded as 16-bit 2's complement codes -32767 to 32767 """
+            codes = np.round(32767 * farr)
+            # the int16 cast below would wrap an out-of-range value (1.2 came out as -0.8), so refuse it first
+            gb.check_dac_codes(codes, -32767, 32767, farr, name, times)
+            return codes.astype(np.int16).view(np.uint16)
 
-        def tx_complex(times, farr, tolerance=2e-6):
-            """times: float time array, farr: complex float array, [-1-1j, 1+1j]
+        def tx_complex(times, farr, name, tolerance=2e-6):
+            """times: float time array, farr: complex float array, [-1-1j, 1+1j], name: channel label for error messages
             tolerance: minimum difference two values need to be considered binary-unique (2e-6 corresponds to ~19 bits)
             -- returns a tuple with repeated elements removed"""
             idata, qdata = farr.real, farr.imag
+            # convert before stripping the repeated values, so that every value the user supplied is range-checked
+            # (NaN never counts as a change, so the stripping would otherwise silently drop it)
+            ibin, qbin = tx_real(times, idata, name + " real part (I)"), tx_real(times, qdata, name + " imaginary part (Q)")
             unique = lambda k: np.concatenate([[True], np.abs(np.diff(k)) > tolerance])
             # DEBUGGING: use the below lambda instead to avoid stripping repeated values
             # unique = lambda k: np.ones_like(k, dtype=bool)
             idata_u, qdata_u = unique(idata), unique(qdata)
             tbins = ( times_us(times[idata_u] + self._initial_wait), times_us(times[qdata_u] + self._initial_wait) )
-            txbins = ( tx_real(idata[idata_u]), tx_real(qdata[qdata_u]) )
+            txbins = ( ibin[idata_u], qbin[qdata_u] )
             return tbins, txbins
 
         for key, (times, vals) in seq_dict.items():
             # each possible dictionary entry returns a tuple (even if one element) for the binary dictionary to send to marcompile
             tbin = times_us(times + self._initial_wait),
             if key in ['tx0_i', 'tx0_q', 'tx1_i', 'tx1_q']:
-                valbin = tx_real(vals),
+                valbin = tx_real(times, vals, key),
                 keybin = key,
             elif key in ['tx0', 'tx1']:
-                tbin, valbin = tx_complex(times, vals)
+                tbin, valbin = tx_complex(times, vals, key)
                 keybin = key + '_i', key + '_q'
             elif key in ['grad_vx', 'grad_vy', 'grad_vz', 'grad_vz2',
                          'fhdo_vx', 'fhdo_vy', 'fhdo_vz', 'fhdo_vz2',
@@ -240,7 +254,7 @@ class Experiment:
                 # marcompile will figure out whether the key matches the selected grad board
                 keyb, channel = self.gradb.key_convert(key)
                 keybin = keyb, # tuple
-                valbin = self.gradb.float2bin(vals, channel),
+                valbin = self.gradb.float2bin(vals, channel, name=key, times=times),
 
                 # hack to de-synchronise GPA-FHDO outputs, to give the
                 # user the illusion of being able to output on several

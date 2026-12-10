@@ -43,3 +43,14 @@ variables, or another configuration source.
 Creating an `Experiment` opens a connection to the configured MaRCoS server.
 See the [examples](https://github.com/marcos-mri/marcos/tree/main/client/examples)
 and the MaRCoS wiki for sequence construction and execution examples.
+
+## Output ranges
+
+TX and gradient amplitudes are in units of full scale, from -1 to 1. For the
+complex `tx0` and `tx1` keys the limit applies to the real and the imaginary
+part separately. `Experiment.add_flodict()` and the gradient boards'
+`float2bin()` raise `ValueError` for a value outside that range, for NaN and
+for infinity; the message names the channel, the value, its index and its time.
+Values are never clipped, so scale a waveform before adding it. Integer DAC
+codes given directly, through `Experiment.add_intdict()` or a CSV file, are not
+checked.
