@@ -1209,7 +1209,7 @@ class ReceiveFlushTests(StreamingTestCase):
         runs = {}
         for interval in (0, 2):
             options = (RX_FLUSH, str(interval)) if interval else ()
-            with self.subTest(interval=interval), simulator(TX_STREAMING, *options) as sim:
+            with simulator(TX_STREAMING, *options) as sim:
                 chunks = []
                 result = self.stream(sim, program, ring=True, expected_pairs=pairs,
                                      on_rx=lambda index, samples: chunks.append(samples))
