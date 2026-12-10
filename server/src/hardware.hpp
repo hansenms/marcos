@@ -79,7 +79,9 @@ public:
 
 	/// @brief Halt and reset all outputs to default values, even
 	/// if the cores are currently running. Activated when an
-	/// emergency stop command arrives. If @p sa is non-null, any
+	/// emergency stop command arrives. Zeroes the TX outputs, clears
+	/// the gates, trigger output and LEDs, and parks the gradient
+	/// DACs. If @p sa is non-null, any
 	/// diagnostics raised while zeroing the gradient DACs (e.g. a
 	/// GPA serialiser that fails to go idle within
 	/// ``_gpa_idle_tries_limit`` polls) are surfaced to the client

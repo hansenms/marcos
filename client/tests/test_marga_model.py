@@ -762,5 +762,18 @@ class ModelTest(unittest.TestCase):
         # the OCRA1 updates its four DACs together
         self.assertEqual([s for _, s in states], [(0,) * 4, (100001, 120002, 130003, 140004), (0,) * 4])
 
+    def test_halt_and_reset_clears_gates(self):
+        """halt_and_reset clears the TX gate, RX gate, trigger output and LEDs"""
+        sc.command({'direct': (mc.GATES_LEDS << 24) | 0x5507}, self.s)
+        halted, status, regs = self._halt_and_reset()
+        close_sim(self.s, self.p)
+        trace = read_sim_trace()
+        gates = [s for _, s in output_states(trace, CSV_GATES)]
+        leds = [s for _, s in output_states(trace, CSV_LEDS)]
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(gates, [(0, 0, 0), (1, 1, 1), (0, 0, 0)])
+        self.assertEqual(leds, [(0,), (0x55,), (0,)])
+
 if __name__ == "__main__":
     unittest.main()

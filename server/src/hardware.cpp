@@ -1037,6 +1037,10 @@ void hardware::halt_and_reset(server_action *sa) {
 		wr32(_direct, (tx_buf << 24) | 0x0000);
 	}
 
+	// Drop the TX gate, RX gate and trigger output, and turn off the
+	// LEDs (buffer 15, GATES_LEDS).
+	wr32(_direct, (15 << 24) | 0x0000);
+
 	// Park the gradient DACs at their per-board zero-current code so
 	// the amplifier isn't left driving a static current after a cancel.
 	// The words are board-specific (OCRA1 uses 0x...10000 frames at DAC
