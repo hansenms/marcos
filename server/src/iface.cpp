@@ -6,6 +6,7 @@
 #include <iostream>
 #include <cassert>
 #include <poll.h>
+#include <netinet/tcp.h>
 #include <sys/time.h>
 #include "tx_stream_ingress.hpp"
 
@@ -286,6 +287,14 @@ void iface::init(unsigned port, const char *listen_address) {
 // Preserve the established MaRCoS Rx and terminal reply formats for TX streaming.
 static void serve_tx_stream(int fd) {
 	tx_stream_ingress input(fd, hw->tx_stream_time());
+	// Ready, every RX chunk, every credit update and the terminal reply are
+	// whole messages, each handed to the kernel in one piece. Without
+	// TCP_NODELAY the kernel may hold a small one back until the client has
+	// acknowledged the one before it, which for a partial RX chunk can be
+	// tens of milliseconds. A connection without it still works; the
+	// terminal reply then says so.
+	const int no_delay = 1;
+	const bool sends_at_once = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof no_delay) == 0;
 	try {
 		const timeval limit{5, 0};
 		if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) != 0)
@@ -340,6 +349,9 @@ static void serve_tx_stream(int fd) {
 	mpack_writer_set_context(&writer, &stream);
 	mpack_writer_set_flush(&writer, &write_stream);
 	server_action action(mpack_tree_root(&tree), &writer, &stream);
+	if (!sends_at_once)
+		action.add_warning("TX streaming could not set TCP_NODELAY on the connection;"
+		                   " small RX chunks may be held back by the TCP stack");
 	action.process_request(&input);
 	action.finish_reply();
 	action.send_reply();
