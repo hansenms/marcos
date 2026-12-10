@@ -354,7 +354,7 @@ class CompleteProgramTests(StreamingTestCase):
     @unittest.skipUnless(SMALL_RING_SIM.exists(), f'{SMALL_RING_SIM} is not built')
     def test_program_of_more_than_two_staging_rings(self):
         # TXS2 keeps what the host has sent in a ring on the ARM and grants credit as the FPGA
-        # frees it. 306,002 words go 2.3 times around a ring of 131,072 and 4.7 times around
+        # frees it. 305,534 words go 2.3 times around a ring of 131,072 and 4.7 times around
         # the instruction memory. After the first lap of the memory the program runs at 8.5
         # clock cycles per word, the two no-operation words of each block included.
         slow, fast = [190] * 32_766, [28] * 60_000
