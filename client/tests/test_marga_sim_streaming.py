@@ -757,34 +757,49 @@ class StoppedRunTests(StreamingTestCase):
 
     def test_host_silent_beyond_the_lease(self):
         class OneWayConnection:
-            """A connection that loses what the host sends once Start has gone out: what the
-            server sees of a host that hangs, or of a link that fails in one direction."""
+            """A connection that loses what the host sends from two seconds after Start on:
+            what the server sees of a host that hangs, or of a link that fails in one
+            direction. Until then the heartbeats of the client get through."""
 
             def __init__(self, sock):
-                self.sock, self.silent = sock, False
+                self.sock, self.silent_from, self.last_sent, self.heartbeats = sock, None, None, 0
 
             def sendall(self, data):
-                if not self.silent:
+                now = monotonic()
+                if self.silent_from is None or now < self.silent_from:
                     self.sock.sendall(data)
-                    self.silent = data.startswith(b'STRT')
+                    self.last_sent = now
+                    if data.startswith(b'STRT'):
+                        self.silent_from = now + 2.0
+                    elif data.startswith(b'PING'):
+                        self.heartbeats += 1
 
             def __getattr__(self, name):
                 return getattr(self.sock, name)
 
-        # 60 million ticks, complete before Start: no refill is due, only the lease can end it.
+        connections = []
+
+        def one_way(sock):
+            connections.append(OneWayConnection(sock))
+            return connections[-1]
+
+        # 90 million ticks, complete before Start: no refill is due, only the lease can end it.
         program = [*self.OUTPUTS,
-                   *(word for block in range(600) for word in (gates(led=block % 255 + 1), wait(100_000))),
+                   *(word for block in range(900) for word in (gates(led=block % 255 + 1), wait(100_000))),
                    output(5, 0), gates(), FINISH]
         with simulator(TX_STREAMING) as sim:
-            began = monotonic()
-            result = self.stream(sim, program, ring=True, connection=OneWayConnection)
-            self.assertGreaterEqual(monotonic() - began, 3.0)  # the lease, on the wall clock
+            result = self.stream(sim, program, ring=True, connection=one_way)
+            ended = monotonic()
             self.assert_failed(result, LEASE_ERROR)
+            # The lease is three seconds on the wall clock, counted from the last frame that
+            # reached the server: the heartbeats that got through after Start renewed it.
+            self.assertGreaterEqual(connections[0].heartbeats, 1)
+            self.assertGreaterEqual(ended - connections[0].last_sent, 3.0)
             self.assert_idle(sim)
             self.assert_recovers(sim, ring=True)
             self.assertEqual(sim.close(), 0)
             rows = self.without_recovery(sim.output_rows())
-            self.assertLess(self.assert_stopped_behind_a_wait(rows, program), 600)
+            self.assertLess(self.assert_stopped_behind_a_wait(rows, program), 900)
 
     def test_host_disconnects_during_a_run(self):
         def failing_application(index, samples):
