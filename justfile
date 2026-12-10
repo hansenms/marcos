@@ -103,6 +103,8 @@ test-marga-sim *args: build-marga-sim
     python -m unittest test_marga_model test_marga_sim {{args}}
 
 # Client-side unit tests that need neither the simulator nor a Red Pitaya.
+# test_tx_stream uses socket pairs and skips its one test of the native
+# fixture (server/tests/check_tx_stream.py --client-smoke runs that one).
 #
 # `args` are forwarded to `python -m unittest`.
 [group('Tests')]
@@ -111,7 +113,8 @@ test-client-offline *args:
     set -euo pipefail
 
     cd client/tests
-    python -m unittest test_range_checks test_experiment_offline {{args}}
+    python -m unittest test_range_checks test_experiment_offline \
+        test_incremental test_compiler_inputs test_tx_stream {{args}}
 
 # Client-side unittest suite against a real marcos_server on a Red Pitaya.
 #
