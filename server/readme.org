@@ -17,6 +17,7 @@ reviewed deterministic programs on the supported GPA-FHDO configuration.
 | Option | Effect |
 |--------+--------|
 | =--experimental-tx-streaming-gpa-fhdo= | Advertises and enables TX streaming on the compatible board. |
+| =--tx-stream-rx-flush-ms N= | In a TX streaming run, sends the received pairs that are waiting once the first of them has waited N ms, instead of only when there are 4096 or the run has ended. The default, 0, is no flush. Supported values range from 0 to 1000 ms. Needs the option above. |
 | =--max-request-mib N= | Sets the whole-upload request limit, including MessagePack framing. The default is 160 MiB. Supported values range from 32 to 160 MiB. |
 
 Use the [[file:../docs/tx_streaming.md][TX streaming guide]] for capabilities, Ready and Start,
