@@ -102,6 +102,19 @@ test-marga-sim *args: build-marga-sim
     cd client/tests
     python -m unittest test_marga_model test_marga_sim {{args}}
 
+# TX streaming (TXS1 and TXS2) against the marga Verilator simulator. Every
+# test starts its own marga_sim with --experimental-tx-streaming-gpa-fhdo on
+# a port chosen by the system, and checks the simulator's output log.
+#
+# `args` are forwarded to `python -m unittest`.
+[group('Tests')]
+test-marga-sim-streaming *args: build-marga-sim
+    #! /usr/bin/env bash
+    set -euo pipefail
+
+    cd client/tests
+    python -m unittest test_marga_sim_streaming {{args}}
+
 # Client-side unit tests that need neither the simulator nor a Red Pitaya.
 # test_tx_stream uses socket pairs and skips its one test of the native
 # fixture (server/tests/check_tx_stream.py --client-smoke runs that one).
