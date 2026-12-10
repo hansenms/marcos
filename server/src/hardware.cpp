@@ -947,7 +947,12 @@ hardware::fsm_stop hardware::wait_fsm_stop() {
 		// was read after it had passed.
 		const std::uint64_t elapsed = _tx_stream_clock->fpga_ns() - start;
 		uint32_t state = rd32(_exec) >> 24;
-		if (state == MAR_STATE_HALT || state == MAR_STATE_IDLE) return fsm_stop::stopped;
+		if (state == MAR_STATE_HALT || state == MAR_STATE_IDLE) {
+			// Registers that have stopped answering read as zero,
+			// which is IDLE. Believe the state only if the stop
+			// request still reads back.
+			return rd32(_ctrl) == 0x2 ? fsm_stop::stopped : fsm_stop::timed_out;
+		}
 		// With the stop request asserted the FSM cannot return to RUN
 		// once it has left it. If it is still in RUN after it has had
 		// the time to execute the whole instruction memory, the

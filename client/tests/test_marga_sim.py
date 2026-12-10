@@ -220,6 +220,24 @@ class SimulatedTimeLimitTests(unittest.TestCase):
                                  {(0x12340000, 0x23450000)})
                 self.assertEqual(sim.close(), 3)
 
+    def test_halt_fails_when_the_model_stops_while_it_waits(self):
+        # The FSM is in a WAIT that outlasts the limit. halt_and_reset keeps its stop request
+        # up and polls the state, which runs the model into its limit. A stopped model reads
+        # as zero, and state zero is IDLE: that must not pass for an FSM that has halted.
+        with simulator('--max-sim-cycles', '400000') as sim:
+            sim.request({'mar_mem': pack([wait(1_000_000), leds(5), FINISH])})
+            sim.request({'ctrl': 1})
+            sim.request({'regstatus': 0})  # a few bus accesses, for the FSM to get going
+            replies, status = sim.request({'regstatus': 0})
+            self.assertEqual(replies['regstatus'][0] >> 24, 3)  # COUNTDOWN: inside the WAIT
+            self.assertNotIn('errors', status)
+            replies, status = sim.request({'halt_and_reset': 0})
+            self.assertIs(replies['halt_and_reset'], False)
+            self.assertEqual(len([message for message in status['errors'] if 'halt: FSM did not stop' in message]), 1)
+            self.assertEqual(len([message for message in status['errors'] if 'simulated-time limit' in message]), 1)
+            self.assertEqual(sim.close(), 3)
+            self.assertEqual(sim.led_changes(), [])
+
 
 @unittest.skipUnless(MARGA_SIM.exists(), f'{MARGA_SIM} is not built')
 class TxStreamingTests(unittest.TestCase):
