@@ -207,10 +207,16 @@ class StreamingTestCase(unittest.TestCase):
         self.assert_completed(self.stream(sim, self.RECOVERY, ring=ring))
 
     def without_recovery(self, rows):
-        """The output log without the two rows of the RECOVERY run at its end."""
+        """The output log without the two rows of the RECOVERY run at its end.
+
+        Every row before them was written before the RECOVERY run began. A streamed run
+        clears the outputs itself when it starts, after it has filled the instruction memory
+        with FINISH (three clock cycles per word): an output that the stop of the run before
+        had left on would change only then, right before the first row of RECOVERY."""
         (on, led_on), (off, led_off) = [(row[0], row[LEDS]) for row in rows[-2:]]
         self.assertEqual((led_on, led_off, off - on), (0x5A, 0, ticks_of(self.RECOVERY[:2])))
         self.assertEqual({column: rows[-1][column] for column in PARKED}, PARKED)
+        self.assertLess(rows[-3][0], on - 3 * 65_536, 'an output was left for the next run to clear')
         return rows[:-2]
 
     def assert_program_rows(self, rows, words, *, complete=True):
