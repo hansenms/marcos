@@ -351,7 +351,7 @@ static void serve_tx_stream(int fd) {
 	server_action action(mpack_tree_root(&tree), &writer, &stream);
 	if (!sends_at_once)
 		action.add_warning("TX streaming could not set TCP_NODELAY on the connection;"
-		                   " small RX chunks may be held back by the TCP stack");
+		                   " small Rx chunks may be held back by the TCP stack");
 	action.process_request(&input);
 	action.finish_reply();
 	action.send_reply();
