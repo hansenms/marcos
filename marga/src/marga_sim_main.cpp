@@ -25,8 +25,12 @@ extern "C" {
 // Verilator model
 #include "marga_model.hpp"
 
+#include <cerrno>
+#include <cstdlib>
 #include <iostream>
+#include <string_view>
 #include <sstream>
+#include <vector>
 
 unsigned SERVER_VERSION_UINT;
 std::string SERVER_VERSION_STR;
@@ -35,7 +39,60 @@ marga_model *mm;
 hardware *hw;
 iface *ifa;
 
+// Time source of the simulator for the TX streaming time rules.
+//
+// The refill deadline asks whether the FPGA has used up the instructions
+// committed to it, so here it follows simulated FPGA time: the model only
+// advances inside bus accesses, and far slower than real time. The
+// host-activity lease asks whether the client has gone silent, which stays
+// a wall-clock question, so host_ns() is inherited unchanged.
+class sim_stream_clock: public tx_stream_wall_clock {
+public:
+	// One model cycle is one period of the 122.88 MHz FPGA clock, 3125/384 ns.
+	std::uint64_t fpga_ns() override { return mm->cycles() * 3125 / 384; }
+};
+
+// A whole decimal number within [low, high], as marcos_server reads --max-request-mib.
+static bool parse_number(const char *text, unsigned long long low, unsigned long long high,
+                         unsigned long long &value) {
+	char *end = nullptr;
+	errno = 0;
+	value = std::strtoull(text, &end, 10);
+	return !errno && end != text && !*end && value >= low && value <= high;
+}
+
+static void usage(std::ostream &out) {
+	out << "Usage: marga_sim [OPTIONS] [DUMPTYPE [DUMPPATH(S)]]\n"
+	    << "  DUMPTYPE is csv, fst or both; run without arguments for examples.\n"
+	    << "Options:\n"
+	    << "  --experimental-tx-streaming-gpa-fhdo  accept TX streaming runs, as marcos_server does with this flag\n"
+	    << "  --max-request-mib 32..160  complete legacy request limit in MiB, including MessagePack framing"
+	    << " (default " << iface::default_max_request_mib << ")\n";
+}
+
 int main(int argc, char *argv[]) {
+	bool tx_stream = false;
+	unsigned long long max_request_mib = iface::default_max_request_mib;
+	// Everything that is not an option goes to the model (dump type and paths), as before.
+	std::vector<char *> model_args{argv[0]};
+	for (int i = 1; i < argc; ++i) {
+		const std::string_view arg(argv[i]);
+		const bool has_value = i + 1 < argc;
+		if (arg.substr(0, 2) != "--") {
+			model_args.push_back(argv[i]);
+		} else if (arg == "--experimental-tx-streaming-gpa-fhdo") {
+			tx_stream = true;
+		} else if (arg == "--max-request-mib" && has_value) {
+			if (!parse_number(argv[++i], 32, 160, max_request_mib)) {
+				std::cerr << "Use --max-request-mib with an integer from 32 to 160.\n";
+				return 2;
+			}
+		} else {
+			usage(arg == "--help" ? std::cout : std::cerr);
+			return arg == "--help" ? 0 : 2;
+		}
+	}
+
 	// Global version string creation
 	std::stringstream sv;
 	sv << VERSION_MAJOR << "." << VERSION_MINOR << "." << VERSION_DEBUG;
@@ -44,9 +101,10 @@ int main(int argc, char *argv[]) {
 
 	std::cout << "MaRCoS server + MARGA sim model, version " << SERVER_VERSION_STR << std::endl;
 
-	mm = new marga_model(argc, argv);
-	hw = new hardware();
-	ifa = new iface();
+	mm = new marga_model(int(model_args.size()), model_args.data());
+	sim_stream_clock stream_clock;
+	hw = new hardware(tx_stream, &stream_clock);
+	ifa = new iface(11111, unsigned(max_request_mib));
 	ifa->run_stream();
 
 	// Cleanup

@@ -202,6 +202,10 @@ marga_model::~marga_model() {
 	if (_csv_output) delete csv;
 }
 
+vluint64_t marga_model::cycles() const {
+	return main_time / 10;
+}
+
 int marga_model::tick() {
 	if (main_time < MAX_SIM_TIME) {
 		// TODO: progress bar

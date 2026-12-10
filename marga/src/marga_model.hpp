@@ -20,6 +20,9 @@ public:
 	// If system's finished, return -1; otherwise 0
 	int tick();
 
+	/// Clock cycles simulated so far
+	vluint64_t cycles() const;
+
 	// Reads and writes must be relative to marga's memory space
 	// (i.e. slave reg 0 has address 0x0, slave reg 1 has address
 	// 0x4, etc
