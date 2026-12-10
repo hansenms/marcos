@@ -87,7 +87,9 @@ time bases described below, on a local socket pair.
 `server/tests/check_tx_stream_rx_flush.py` builds the same loopback fixture and
 checks `--tx-stream-rx-flush-ms` as `marcos_server` reads it, the capability
 reply, one run with the flush on and one without, and, with a sender thread
-slowed down for the purpose, a flush that finds no free Rx buffer.
+slowed down for the purpose, a flush that finds no free Rx buffer. In that
+second build the server also prints what the system reports for `TCP_NODELAY`
+on the connection of a streamed run; the check requires that it is set.
 
 ## RTL simulator
 

@@ -11,7 +11,7 @@ deadline is. It checks:
 
 1. the option as marcos_server itself reads it: usage, range, and that it needs the TX
    streaming switch;
-2. the capability reply with and without the option;
+2. the capability reply with and without the option, and with both ends of the range;
 3. a TX streaming run of two receive windows of 64 pairs, 200 ms of model time apart. With
    an interval of 2 ms the first window arrives while the program is incomplete, the rest
    of the program is sent only then, and the run completes with one Rx packet per window.
@@ -21,7 +21,9 @@ deadline is. It checks:
    thread that sleeps before every Rx packet, runs twelve windows with an interval of
    1 ms. The server has four buffers: three windows leave by time, the flush of the
    fourth has to wait, and the pairs of the others stay in the buffer that is being
-   filled until the run ends. Every pair arrives, in order.
+   filled until the run ends. Every pair arrives, in order;
+5. TCP_NODELAY on the connection of a streamed run. The second build also prints the
+   socket option, as the system reports it, when the run begins.
 
 The simulator tests (client/tests/test_marga_sim_streaming.py) check the flush itself more
 closely, on the RTL; they do not run marcos_server's own main().
@@ -35,6 +37,8 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+
+import msgpack
 
 import check_tx_stream as fixture
 
@@ -116,11 +120,18 @@ def twelve_windows():
 
 def build_slow_sender(root, zig):
     """The fixture that build_fixture() left in root/src, with a sender thread that takes
-    0.3 s for every Rx packet: far longer than the whole run of twelve_windows() takes."""
+    0.3 s for every Rx packet: far longer than the whole run of twelve_windows() takes.
+    It also prints, when a streamed run begins, what getsockopt() says about TCP_NODELAY
+    on the connection of that run."""
     source, build = root / 'src', root / 'slow-sender'
     fixture.substitute(source / 'hardware.cpp', '\t\tmpack_write_u32(&w, marcos_rx_chunk);',
                        '\t\tstd::this_thread::sleep_for(std::chrono::milliseconds(300));\n'
                        '\t\tmpack_write_u32(&w, marcos_rx_chunk);')
+    fixture.substitute(source / 'iface.cpp', '\taction.process_request(&input);',
+                       '\t{\n\t\tint no_delay_now = -1;\n\t\tsocklen_t size = sizeof no_delay_now;\n'
+                       '\t\tgetsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay_now, &size);\n'
+                       '\t\tfprintf(stderr, "FIXTURE_TCP_NODELAY %d\\n", no_delay_now);\n\t}\n'
+                       '\taction.process_request(&input);')
     build.mkdir()
     subprocess.run([zig, 'c++', '-std=c++17', '-O3', '-pthread', '-DVERILATOR_BUILD',
                     f'-DMARCOS_TX_STREAM_RING_WORDS={fixture.ARM_TEST_RING_WORDS}',
@@ -139,14 +150,18 @@ def check_no_free_buffer(slow):
     # milliseconds), so even the sender thread as it is may fall behind here. The slow one
     # makes it certain: it holds the first packet until long after the run has ended.
     program = twelve_windows()
-    with fixture.native_server(slow, TX_STREAMING, RX_FLUSH, '1') as (port, _):
+    with fixture.native_server(slow, TX_STREAMING, RX_FLUSH, '1') as (port, log_path):
         # run() checks every pair against the model's numbering: none missing, none out of order.
         packets, _, status = run(port, program, rest_after_first_rx=False)
         assert not status.get('errors') and sum(packets) == 12 * 64, (packets, status)
         assert packets[:3] == [64] * 3 and len(packets) < 12, packets
         pool = pool_info(status)
         assert pool['size'] == '4' and pool['low watermark'] == '0' and int(pool['empty count']) > 0, status
-    return {'rx_packets': packets, 'status': status}
+        # One streamed run so far, and its connection had TCP_NODELAY when the run began. (The
+        # status connections of run() are not streamed runs and print nothing.)
+        no_delay = [line for line in log_path.read_text().splitlines() if line.startswith('FIXTURE_TCP_NODELAY')]
+        assert no_delay == ['FIXTURE_TCP_NODELAY 1'], no_delay
+    return {'rx_packets': packets, 'status': status, 'tcp_nodelay': no_delay}
 
 
 def check(root):
@@ -171,6 +186,20 @@ def check(root):
         assert 'rx time flush: interval=2 ms, partial chunks sent=2' in status.get('infos', []), status
         results['interval 2 ms'] = {'rx_packets': packets, 'rx_packets_when_the_rest_was_sent': sent_after,
                                     'status': status}
+    # Both ends of the range, as marcos_server reads them. Zero is no flush, and is accepted
+    # without TX streaming too; such a server has no capability reply.
+    with fixture.native_server(root, TX_STREAMING, RX_FLUSH, '1000') as (port, log_path):
+        assert fixture.control(port, {'resident_tx_modes': 0})['resident_tx_modes'] == modes | {'rx_flush_ms': 1000}
+        assert 'TX streaming Rx flush interval: 1000 ms' in log_path.read_text()
+    with fixture.native_server(root, TX_STREAMING, RX_FLUSH, '0') as (port, log_path):
+        assert fixture.control(port, {'resident_tx_modes': 0})['resident_tx_modes'] == modes
+        assert 'Rx flush interval' not in log_path.read_text()
+    with fixture.native_server(root, RX_FLUSH, '0') as (port, log_path):
+        with socket.create_connection((fixture.LOOPBACK, port), timeout=15) as sock:
+            fixture.request(sock, 0, {'resident_tx_modes': 0})
+            reply = fixture.receive(sock, msgpack.Unpacker(raw=False))
+        assert reply[:4] == [128, 1, 0, fixture.VERSION] and 'resident_tx_modes' not in reply[4], reply
+        assert 'Rx flush interval' not in log_path.read_text()
     return results
 
 
@@ -195,6 +224,8 @@ def main():
     print(f'PASS marcos_server checks {RX_FLUSH}: usage, {refused} refused command lines')
     for name, result in results.items():
         print(f"PASS {name}: Rx packets of {result['rx_packets']} pairs; infos {result['status'].get('infos', [])}")
+    no_delay = results['interval 1 ms, slow sender']['tcp_nodelay']
+    print(f'PASS TCP_NODELAY on the connection of a streamed run: {no_delay}')
 
 
 if __name__ == '__main__':
