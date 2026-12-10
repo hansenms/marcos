@@ -1,10 +1,11 @@
 """TX streaming (TXS1 and TXS2) against the RTL simulator, checked in the simulator's output log.
 
-Needs the simulator built at marga/build/marga_sim; ``just test-marga-sim-streaming`` builds
-it and runs this file. Every test starts its own private simulator with the TX streaming
-switch (see test_marga_sim.py) and drives it as an application would: ``query_tx_stream`` on
-one connection, ``run_tx_stream`` on the next, ``Experiment`` and ``plan_incremental`` for a
-compiled sequence.
+Needs the simulator built at marga/build/marga_sim and, for one test, a second one with a
+small TX streaming staging ring at marga/build-small-ring/marga_sim;
+``just test-marga-sim-streaming`` builds both and runs this file. Every test starts its own
+private simulator with the TX streaming switch (see test_marga_sim.py) and drives it as an
+application would: ``query_tx_stream`` on one connection, ``run_tx_stream`` on the next,
+``Experiment`` and ``plan_incremental`` for a compiled sequence.
 
 The reply of the server is half of each check. The other half is the output log of the
 simulator, one row for every clock cycle in which an output of the FPGA model changed: it
@@ -15,7 +16,7 @@ complete once the simulator has shut down, so each test reads it last.
 Simulated time passes about 26 times slower than real time, and only while the server
 accesses the bus. Three consequences for what these tests can show:
 
-- Programs are short: a few million clock cycles at most.
+- Programs are short: ten million clock cycles or so at most.
 - A moment inside a run is found through the receiver, not through the wall clock: the
   server sends a chunk for every 4096 pairs, which the model produces at a programmed rate.
 - A server that stalls costs no simulated time: the FPGA model stands still with it. The
