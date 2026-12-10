@@ -63,6 +63,9 @@ struct rx_chunk {
 
 class hardware {
 public:
+	/// Largest value of --tx-stream-rx-flush-ms.
+	static constexpr unsigned max_tx_stream_rx_flush_ms = 1000;
+
 	/// @param stream_clock time source for the TX streaming time
 	/// rules and for the time halt() gives the FPGA to stop; null
 	/// selects the monotonic clock (see tx_stream_clock.hpp). Not
@@ -70,8 +73,13 @@ public:
 	/// @param emulated_mem_file file that stands in for the
 	/// memory-mapped devices when not compiled for the ARM; null
 	/// selects the default path. Ignored on the ARM.
+	/// @param tx_stream_rx_flush_ms flush interval of a TX streaming
+	/// run, 0 to max_tx_stream_rx_flush_ms milliseconds: received
+	/// pairs leave as a partial RX chunk once the first of them has
+	/// waited this long on stream_clock.fpga_ns(). 0 sends a chunk
+	/// only when it is full or the run has ended.
 	explicit hardware(bool enable_tx_stream = false, tx_stream_clock *stream_clock = nullptr,
-	                  const char *emulated_mem_file = nullptr);
+	                  const char *emulated_mem_file = nullptr, unsigned tx_stream_rx_flush_ms = 0);
 	~hardware();
 
 	int run_request(server_action &sa, tx_stream_ingress *tx_stream = nullptr);
@@ -126,6 +134,7 @@ private:
 	const bool _tx_stream_enabled;
 	tx_stream_wall_clock _wall_clock;
 	tx_stream_clock *const _tx_stream_clock;
+	const unsigned _tx_stream_rx_flush_ms;
 	void park_tx_stream(server_action &sa);
 
 	enum class fsm_stop {
