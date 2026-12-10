@@ -4,7 +4,7 @@ TX streaming overlaps production and upload of a fixed Marga instruction sequenc
 
 ## Server and Python client
 
-The server advertises the `TXS1` protocol when started with `--experimental-tx-streaming-gpa-fhdo`. The separate `--max-request-mib` option accepts an integer from 32 to 160 and changes the limit for complete legacy requests. The default is 160 MiB, including MessagePack framing. Use `--max-request-mib 32` to apply the former limit.
+The server advertises the `TXS1` protocol when started with `--experimental-tx-streaming-gpa-fhdo`. With `--tx-stream-rx-flush-ms N` it also sends received samples by time during a streamed run; see [Rx time flush](#rx-time-flush). The separate `--max-request-mib` option accepts an integer from 32 to 160 and changes the limit for complete legacy requests. The default is 160 MiB, including MessagePack framing. Use `--max-request-mib 32` to apply the former limit.
 
 The Python package exposes `marcos_client.tx_stream.query_tx_stream` and `run_tx_stream`. Query capabilities on a fresh status connection, close it, then use a dedicated run socket. Pass one complete program with its FINISH word, or an exact startup prefix with no FINISH and a lazy `tail` iterable. For a lazy run, pass an upper bound on the total instruction count including FINISH. Provide the expected I/Q pair counts and an `on_rx` callback to consume raw Rx. An optional `threading.Event` requests Cancel. `on_ready` runs before the client sends Start.
 
@@ -31,9 +31,38 @@ Integer fields outside instruction payloads use network byte order. Each Marga i
 | `ERRG` | `u32` reason length in bytes, then UTF-8 reason |
 | `STRT` | 16-byte run ID from Ready |
 
-The server sends ordered MessagePack Rx responses `[3, chunk_index, samples]` after Start and ends with the regular MaRCoS terminal response carrying the `run_seq` result and status. Samples are raw I/Q from enabled receiver lanes. The Python client can verify expected sample counts. Applications assemble their own ADC windows.
+The server sends ordered MessagePack Rx responses `[3, chunk_index, samples]` after Start and ends with the regular MaRCoS terminal response carrying the `run_seq` result and status. Samples are raw I/Q from enabled receiver lanes. The Python client can verify expected sample counts. Applications assemble their own ADC windows. An Rx response has no fixed size: the server sends one when it has collected 4096 pairs on a lane (a response then holds that many or a little more), and one with what is left when the run has ended. With the Rx time flush it also sends smaller ones during the run.
 
 The current maximum is 16,777,216 words per run and 16,384 words per DATA frame. The FPGA initial fill is at most 65,531 words. An incomplete startup prefix must meet the server's 6,250,000-tick minimum on that initial fill. Its runtime refill guard checks the committed instruction frontier. A complete program exceeding that initial fill is subject to the same reserve check. Keep supplying complete frames or heartbeats during execution. The current server activity lease is three seconds. The client must read and drain Rx even if the acquisition has a quiet interval later on.
+
+## Rx time flush
+
+Without further options a streamed run returns its samples in responses of 4096 pairs. A sequence that acquires 136 pairs every 30 ms fills one in 0.9 s, and a run of fewer than 4096 pairs returns nothing before it ends. The server option
+
+```
+--tx-stream-rx-flush-ms N
+```
+
+sets a flush interval of N milliseconds, an integer from 0 to 1000. The default, 0, is no flush. A value above 0 needs `--experimental-tx-streaming-gpa-fhdo`; without it the server prints a message and exits with status 2, as for a value outside the range. `marga_sim` takes the same option with the same checks.
+
+The rule: in a TX streaming run, when a pair is read from the receive FIFOs into an empty response, the server notes the time. Once that pair has waited N ms, the server sends what it has collected, however little. A response that reaches 4096 pairs first is sent then, as before. So during a run a pair is handed to the sending thread at most N ms after the server read it, plus one pass of the server loop, as long as the client keeps reading. Pairs that are still waiting when the run ends leave with the last response, as before.
+
+What changes for a client:
+
+- More and smaller Rx responses: any number of pairs from one upward, on either lane. The wire format, the order of the samples, the `chunk_index` sequence and the totals are the same. `marcos_client.tx_stream` needs no change and has none.
+- `on_rx` runs once per response, so more often. It must return quickly, as before: on TXS2 the client keeps at most eight batches of responses for a callback that falls behind.
+- The capability reply has one more key next to `general` and `general_ring`: `resident_tx_modes.rx_flush_ms`, the interval in milliseconds, 0 when the flush is off. A server without the option does not send the key. `query_tx_stream` does not report it; read it with a `resident_tx_modes` request.
+- With the flush on, the terminal reply carries one more info line, `rx time flush: interval=N ms, partial chunks sent=K`, where K counts the responses that were sent by time.
+- If N is longer than a receive window and shorter than the gap behind it, every window arrives as one response of its own. A shorter N splits a window; a longer one can put several windows into one response.
+
+What does not change:
+
+- A response still carries no time stamp, tick or window mark. Windows are cut by counting pairs, and a receive FIFO overflow is still reported only in the terminal reply.
+- Whole-upload runs (`run_seq`, with or without a streamed reply) are not flushed.
+- The refill rule, the lease and every other time rule of the run.
+- Nothing is dropped. The server keeps four response buffers. When all of them are waiting for the client, a flush waits too and the pairs stay in the response that is being filled; the info line `rx chunk pool` counts the passes in which that happened.
+
+The interval is measured on the time base of the refill guard: the monotonic clock on the board, simulated FPGA time in `marga_sim` (see [RTL simulator](#rtl-simulator)). The server sets `TCP_NODELAY` on the connection of every streamed run, so that a small response is not held back for the acknowledgement of the one before it. If the socket option cannot be set, the run goes on and the terminal reply carries a warning.
 
 ## Scope
 
@@ -55,11 +84,16 @@ PYTHONPATH=client/src python3 -B client/tests/test_incremental.py
 `server/tests/check_tx_stream_clock.py` builds and runs a unit test of the two
 time bases described below, on a local socket pair.
 
+`server/tests/check_tx_stream_rx_flush.py` builds the same loopback fixture and
+checks `--tx-stream-rx-flush-ms` as `marcos_server` reads it, the capability
+reply, and one run with the flush on and one without.
+
 ## RTL simulator
 
 `marga_sim` links the server sources to the Verilated Marga core. It accepts
-the server's `--experimental-tx-streaming-gpa-fhdo` and `--max-request-mib`
-options, so both TX streaming protocols can run against the RTL. TX streaming
+the server's `--experimental-tx-streaming-gpa-fhdo`, `--tx-stream-rx-flush-ms`
+and `--max-request-mib` options, so both TX streaming protocols can run against
+the RTL. TX streaming
 is off unless the flag is given, as on the server. `just test-marga-sim` runs
 `client/tests/test_marga_sim.py` after the whole-upload tests.
 `just test-marga-sim-streaming` runs the TX streaming suite,
@@ -77,6 +111,7 @@ real time, so `marga_sim` supplies simulated time for one of them:
 | Rule | Time base in `marga_sim` |
 | --- | --- |
 | Refill guard on the committed instruction frontier | Simulated FPGA time: model clock cycles at 122.88 MHz. A refill is late when the simulated FPGA is about to run out of committed instructions, however long that takes on the wall clock. |
+| Rx flush interval (`--tx-stream-rx-flush-ms`) | Simulated FPGA time, read once per pass of the server loop together with the refill guard. An interval of 1 ms is 122,880 model clock cycles. |
 | Time the server gives the sequencer to stop (2 ms to leave a program without a `WAIT`, 250 ms in all) | Simulated FPGA time. This rule applies to every halt, not only to TX streaming. |
 | Host activity lease | Wall clock. Host silence is a property of the client, not of the model. |
 | Handshake, reply and drain time-outs | Wall clock. They are waits on the socket. |
