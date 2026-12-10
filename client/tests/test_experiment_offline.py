@@ -23,6 +23,35 @@ def offline_experiment(grad_board=GradBoard.OCRA1, **kwargs):
     return exp.Experiment(config=config, prev_socket=object(), **kwargs)
 
 
+class InitialWaitTest(unittest.TestCase):
+    """ The pause, in microseconds, that the Experiment adds before the user's time 0 """
+
+    events = {'tx0_i': (np.array([0.0, 2.5]), np.array([0.5, 0]))}
+
+    def ticks(self, e):
+        return e.flo2int(self.events)['tx0_i'][0].tolist()
+
+    def test_default_follows_the_gradient_update_rate(self):
+        # 1 us plus one gradient update period; 122.88 ticks per microsecond
+        self.assertEqual(self.ticks(offline_experiment()), [737, 1044]) # 6 us, 8.5 us
+        self.assertEqual(self.ticks(offline_experiment(grad_max_update_rate=0.1)), [1352, 1659]) # 11 us, 13.5 us
+
+    def test_argument_is_used(self):
+        self.assertEqual(self.ticks(offline_experiment(initial_wait=10)), [1229, 1536]) # 10 us, 12.5 us
+        self.assertEqual(self.ticks(offline_experiment(initial_wait=10, grad_max_update_rate=0.1)), [1229, 1536])
+        self.assertEqual(self.ticks(offline_experiment(initial_wait=2.5)), [307, 614])
+
+    def test_argument_with_a_sequence_in_the_constructor(self):
+        e = offline_experiment(initial_wait=10, seq_dict=self.events)
+        self.assertEqual(e._seq['tx0_i'][0].tolist(), [1229, 1536])
+
+    def test_get_flodict_returns_to_the_user_time_frame(self):
+        e = offline_experiment(initial_wait=10, seq_dict=self.events, auto_leds=False)
+        t, v = e.get_flodict()['tx0_i']
+        # get_flodict() puts a zero event first; the times are back within half a clock tick of 0 and 2.5 us
+        np.testing.assert_allclose(t[1:], [0.0, 2.5], atol=0.5 / 122.88)
+
+
 class ScaleRxTest(unittest.TestCase):
     """ Conversion of the raw RX integers to scaled complex samples """
 
