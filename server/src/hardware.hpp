@@ -74,23 +74,62 @@ public:
 	/// just mimics the shared memory.
 	void init_mem();
 
-	/// @brief Halt the FSM, interrupting any ongoing sequence and/or readout in progress
-	void halt(bool discard_pending_rx = true);
+	/// @brief Halt the FSM, interrupting any ongoing sequence and/or readout in progress.
+	///
+	/// The FSM looks at the stop request only when a WAIT or a
+	/// trigger wait ends, so this can take as long as the longest
+	/// WAIT (2^24 clock cycles, 137 ms at 122.88 MHz). The request
+	/// stays asserted until the FSM has stopped. A program with no
+	/// WAIT, TRIG or FINISH anywhere in the instruction memory never
+	/// looks at the request; it is ended by overwriting the
+	/// instruction memory with FINISH (reported as a warning).
+	///
+	/// If the FSM still does not stop, or the control register does
+	/// not read back the request, the stop request is left asserted,
+	/// so that the program cannot get past its next WAIT, and
+	/// nothing else is touched: the FPGA accepts direct output
+	/// writes only when the FSM is idle, so the outputs stay as the
+	/// program left them. A later halt() tries again.
+	///
+	/// If @p sa is non-null, a failed halt is reported to the client
+	/// as an error and a forced one as a warning.
+	///
+	/// @return true if the FSM is idle; false if it could not be stopped.
+	bool halt(bool discard_pending_rx = true, server_action *sa = nullptr);
 
 	/// @brief Halt and reset all outputs to default values, even
 	/// if the cores are currently running. Activated when an
 	/// emergency stop command arrives. Zeroes the TX outputs, clears
 	/// the gates, trigger output and LEDs, and parks the gradient
-	/// DACs. If @p sa is non-null, any
+	/// DACs. If the FSM cannot be halted, none of this is possible
+	/// (see halt()). If @p sa is non-null, a failed halt and any
 	/// diagnostics raised while zeroing the gradient DACs (e.g. a
 	/// GPA serialiser that fails to go idle within
 	/// ``_gpa_idle_tries_limit`` polls) are surfaced to the client
-	/// via ``server_action::add_warning`` in addition to being
-	/// logged on stderr.
-	void halt_and_reset(server_action *sa = nullptr);
+	/// via ``server_action::add_error`` and
+	/// ``server_action::add_warning`` in addition to being logged
+	/// on stderr.
+	///
+	/// @return what halt() returned: true if the FSM is idle.
+	bool halt_and_reset(server_action *sa = nullptr);
 private:
 	const bool _tx_stream_enabled;
 	void park_tx_stream(server_action &sa);
+
+	enum class fsm_stop {
+		stopped,
+		running,
+		timed_out
+	};
+
+	/// @brief Poll the FSM state after a stop request.
+	///
+	/// @return ``stopped`` once the FSM is in HALT or IDLE;
+	/// ``running`` if it is still executing instructions after the
+	/// time it takes to execute the whole instruction memory, which
+	/// means that the memory holds nothing to stop at; ``timed_out``
+	/// if it is still not stopped after the longest WAIT.
+	fsm_stop wait_fsm_stop();
 
 	/// @brief Wait for a gradient serialiser transfer that a
 	/// preceding bus write may have started, and for it to finish.
@@ -151,7 +190,6 @@ private:
 
 	// Config variables
 	unsigned _read_tries_limit = 1000; // retry attempts for each data sample
-	unsigned _halt_tries_limit = 1000000; // read retry attemps for HALT state at the end of the sequence
 	// Status reads to wait for a gradient serialiser to show busy after a
 	// bus write that may strobe it. The strobe takes 7 clock cycles from
 	// the write to raise the GPA-FHDO busy flag (9 for the OCRA1) and the
@@ -164,6 +202,12 @@ private:
 	// take at least 4096 cycles on any bus (268 us at the 131 ns per read
 	// of the board).
 	unsigned _gpa_idle_tries_limit = 2048;
+	// Reads of the buffer-empty register to wait for the output buffers to
+	// drain after a halt: 4 entries of at most 127 cycles' delay each.
+	unsigned _buf_empty_tries_limit = 1000;
+	// Further reads to let the last entry of each buffer reach its output:
+	// at most 127 cycles, and a read takes 2 or more.
+	unsigned _buf_settle_reads = 80;
 	unsigned _min_rx_reads_per_loop = 16;
 	unsigned _max_rx_reads_per_loop = 1024;
 

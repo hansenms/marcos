@@ -43,14 +43,11 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		sa.add_error("no commands present or incorrectly formatted request");
 	}
 
-	// Halt and reset; returns true if the FSM has already halted (may take up to 2ms to halt the HDL if it's counting down
+	// Halt and reset; returns true if the FSM has halted (which takes until the end of the WAIT it is in, at most 137 ms)
 	sa.get_command_and_start_reply("halt_and_reset", status);
 	if (status == 1) {
 		++commands_understood;
-		halt_and_reset(&sa);
-
-		auto exec = rd32(_exec);
-		bool halted = (exec >> 24) == MAR_STATE_IDLE;
+		bool halted = halt_and_reset(&sa);
 		mpack_write(wr, halted);
 	}
 
@@ -278,7 +275,18 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 
 	// Run a sequence
 	auto runs = sa.get_command_and_start_reply("run_seq", status);
-	if (status == 1) {
+	// ensure that nothing is currently running; halt if it is
+	bool fsm_halted = true;
+	if (status == 1 && !tx_stream && (rd32(_exec) >> 24) != MAR_STATE_IDLE) {
+		sa.add_warning("mar FSM was not idle when the run began");
+		fsm_halted = halt(true, &sa);
+	}
+	if (status == 1 && !fsm_halted) {
+		// The previous program is still running (halt() has reported
+		// it): do not load or start another one on top of it.
+		++commands_understood;
+		mpack_write(wr, c_err);
+	} else if (status == 1) {
 		++commands_understood;
 		char t[100];
 
@@ -287,13 +295,6 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			mpack_write(wr, c_err);
 			mpack_finish_map(wr);
 			return 0;
-		}
-		// ensure that nothing is currently running; halt if it is
-		auto exec = rd32(_exec);
-		if ((exec >> 24) != MAR_STATE_IDLE) {
-			sprintf(t, "mar FSM was not idle when the run began");
-			sa.add_warning(t);
-			halt();
 		}
 
 		// Discard any stale RX samples left from a prior run
@@ -615,7 +616,7 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		if (tx_stream) {
 			// Stop and disable newly arriving Rx, but keep the valid FIFO
 			// prefix for the final drain. Park never reasserts RUN.
-			halt(false);
+			halt(false, &sa);
 			park_tx_stream(sa);
 		} else if (finished) {
 			wr32(_ctrl, 0x0);
@@ -908,34 +909,96 @@ void hardware::init_mem() {
 	_mar_mem = reinterpret_cast<volatile char *>(_mar_base + MARGA_SIZE / 2 / 4);
 }
 
-void hardware::halt(bool discard_pending_rx) {
+// Budgets for hardware::halt(). The FSM (mardecode.sv) looks at the stop
+// request only in PREPARE, which it passes through when a WAIT or a trigger
+// wait ends. Until then it executes at most the 65536 words of the instruction
+// memory (one per clock cycle) and then waits for at most 2^24 cycles.
+//
+// On the board the budgets are wall-clock time, so that they do not depend on
+// the speed of the bus. They hold for any FPGA clock of 68 MHz or more
+// (122.88 MHz: 0.53 ms for the memory, 137 ms for the longest WAIT).
+static const auto halt_run_budget = std::chrono::milliseconds(2);
+static const auto halt_wait_budget = std::chrono::milliseconds(250);
+#ifdef VERILATOR_BUILD
+// Simulated time passes only while the server accesses the bus, 2 clock cycles
+// or more per register read (4 in marga_model.cpp), so in simulation the
+// budgets must also be met in polls: more than 65536 / 2 and (2^24 + 65536) / 2.
+static const unsigned halt_run_min_polls = 40000, halt_wait_min_polls = 9000000;
+#else
+static const unsigned halt_run_min_polls = 0, halt_wait_min_polls = 0;
+#endif
+
+// Instruction that sends the FSM to HALT (mardecode.sv, INSTR_FINISH)
+static const uint32_t mar_instr_finish = 0x01000000;
+
+hardware::fsm_stop hardware::wait_fsm_stop() {
+	using clock = std::chrono::steady_clock;
+	const auto start = clock::now();
+	for (unsigned polls = 0;; ++polls) {
+		// Read the clock first: when a budget has run out, the state
+		// was read after it had passed.
+		const auto elapsed = clock::now() - start;
+		uint32_t state = rd32(_exec) >> 24;
+		if (state == MAR_STATE_HALT || state == MAR_STATE_IDLE) return fsm_stop::stopped;
+		// With the stop request asserted the FSM cannot return to RUN
+		// once it has left it. If it is still in RUN after it has had
+		// the time to execute the whole instruction memory, the
+		// memory holds no WAIT, TRIG or FINISH and never will stop it.
+		if (state == MAR_STATE_RUN && elapsed >= halt_run_budget && polls >= halt_run_min_polls) return fsm_stop::running;
+		if (elapsed >= halt_wait_budget && polls >= halt_wait_min_polls) return fsm_stop::timed_out;
+	}
+}
+
+bool hardware::halt(bool discard_pending_rx, server_action *sa) {
 	// Assert halt (stop_fsm = bit 1).  Keep run_fsm (bit 0) clear so
-	// that HALT state will transition to IDLE once we get there.
+	// that HALT state will transition to IDLE once we get there, and
+	// so that a TRIG_FOREVER ends.
 	wr32(_ctrl, 0x2);
 
 	// Wait for the FSM to reach HALT.  States like COUNTDOWN, TRIG
 	// and RUN don't check stop_fsm, so we must wait for them to
 	// finish naturally until the FSM re-enters PREPARE, which is
 	// the only state that checks stop_fsm and transitions to HALT.
-	unsigned k = 0;
-	while (k < _halt_tries_limit) {
-		uint32_t state = rd32(_exec) >> 24;
-		if (state == MAR_STATE_HALT || state == MAR_STATE_IDLE) break;
-		++k;
+	// The request stays asserted all the while: without it the
+	// program would run on when its WAIT ends.
+	//
+	// If the control register does not read back, the registers are
+	// not answering at all (a simulator that has stopped its clock
+	// does this), and polling them would only use up the budget.
+	fsm_stop stop = rd32(_ctrl) == 0x2 ? wait_fsm_stop() : fsm_stop::timed_out;
+	if (stop == fsm_stop::running) {
+		// The program never passes through PREPARE. End it by
+		// replacing it: the FSM halts on the first FINISH it reads.
+		const std::vector<uint32_t> fence(MARGA_MEM_SIZE / 4, mar_instr_finish);
+		hw_memcpy(_mar_mem, fence.data(), MARGA_MEM_SIZE);
+		const char *msg = "halt: the program had no WAIT, TRIG or FINISH to stop at;"
+		                  " ended it by overwriting the instruction memory with FINISH";
+		fprintf(stderr, "%s\n", msg);
+		if (sa) sa->add_warning(msg);
+		stop = wait_fsm_stop();
 	}
 
-	// Now release halt so the FSM transitions HALT → IDLE.
+	// Now release halt.  HALT has turned into IDLE by itself, since
+	// run_fsm is clear; the FSM cannot start again without run_fsm.
 	// The HDL only processes direct buffer writes in IDLE.
-	wr32(_ctrl, 0x0);
-
-	// Wait for IDLE
-	while (k < _halt_tries_limit) {
-		if ((rd32(_exec) >> 24) == MAR_STATE_IDLE) break;
-		++k;
+	bool idle = false;
+	if (stop == fsm_stop::stopped) {
+		wr32(_ctrl, 0x0);
+		for (unsigned k = 0; k < 16 && !idle; ++k) idle = (rd32(_exec) >> 24) == MAR_STATE_IDLE;
 	}
-	if ((rd32(_exec) >> 24) != MAR_STATE_IDLE) {
-		fprintf(stderr, "halt: FSM did not reach IDLE after %u tries (state=0x%02x)\n",
-		        k, rd32(_exec) >> 24);
+	if (!idle) {
+		// Keep (or put back) the stop request, so that the program
+		// cannot get past its next WAIT. Nothing can be written to
+		// the outputs while the FSM is not idle.
+		wr32(_ctrl, 0x2);
+		char msg[200];
+		snprintf(msg, sizeof(msg),
+		         "halt: FSM did not stop (control=0x%08x, state=0x%02x); the stop request"
+		         " stays asserted and the outputs were not zeroed or parked",
+		         rd32(_ctrl), rd32(_exec) >> 24);
+		fprintf(stderr, "%s\n", msg);
+		if (sa) sa->add_error(msg);
+		return false;
 	}
 
 	// Now in IDLE: turn off readout via direct write to buffer 16
@@ -944,13 +1007,18 @@ void hardware::halt(bool discard_pending_rx) {
 	wr32(_direct, (buf << 24) | (val & 0xffff));
 
 	// Wait a while for all the output buffers to empty
-	while (k < _halt_tries_limit) {
+	for (unsigned k = 0; k < _buf_empty_tries_limit; ++k) {
 		if (rd32(_buf_empty) == MAR_BUF_ALL_EMPTY) break;
-		++k;
 	}
+	// A buffer reads as empty once its last entry has left the FIFO,
+	// which is up to 127 cycles (the entry's delay) before the entry
+	// reaches the output. Let these outputs happen before anything is
+	// written on top of them; a gradient word strobes the serialiser.
+	for (unsigned k = 0; k < _buf_settle_reads; ++k) (void)rd32(_buf_empty);
 
 	// Legacy stop discards stale samples. TX streaming drains after parking.
 	if (discard_pending_rx) discard_rx();
+	return true;
 }
 
 // Gradient control words (output buffer 0, see marga.sv) for parking the
@@ -1021,13 +1089,16 @@ void hardware::park_tx_stream(server_action &sa) {
 		sa.add_error("TX streaming gradient serializer did not confirm idle during software park");
 }
 
-void hardware::halt_and_reset(server_action *sa) {
+bool hardware::halt_and_reset(server_action *sa) {
 	// Old OCRA server comment: set FPGA clock to 143 MHz (VN: not
 	// sure how this works - probably not needed any more?)
 	_slcr[2] = 0xDF0D;
 	_slcr[92] = (_slcr[92] & ~0x03F03F30) | 0x00100700;
 
-	halt();
+	// Direct writes only take effect when the FSM is idle, so if it
+	// cannot be halted there is nothing more to do here; halt() has
+	// reported it and left the stop request asserted.
+	if (!halt(true, sa)) return false;
 
 	// Zero the TX I/Q outputs directly. Buffers 5..8 are TX0_I, TX0_Q,
 	// TX1_I, TX1_Q (see the buffer index constants in
@@ -1077,6 +1148,7 @@ void hardware::halt_and_reset(server_action *sa) {
 		        "client (marcos_client Experiment.__init__) to send "
 		        "the zero words after init_hw().\n", ts);
 	}
+	return true;
 }
 
 bool hardware::write_gpa_word_direct(uint32_t word) {

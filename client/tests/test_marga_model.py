@@ -631,7 +631,7 @@ class ModelTest(unittest.TestCase):
             refl, siml = compare_expt_dict(d, "test_lo_change_expt", self.s, self.p, run_fn=change_lo, **expt_args)
         self.assertEqual(refl, siml)
 
-    ## Gradient park (halt_and_reset)
+    ## Gradient park and halt (halt_and_reset)
 
     def _regstatus(self):
         """[exec, status, status_latch, buf_err, buf_full, buf_empty, rx_locs]; reading clears the latches."""
@@ -774,6 +774,74 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(status, {})
         self.assertEqual(gates, [(0, 0, 0), (1, 1, 1), (0, 0, 0)])
         self.assertEqual(leds, [(0,), (0x55,), (0,)])
+
+    def test_halt_in_long_wait(self):
+        """halt_and_reset while the FSM is in a WAIT of 6 million ticks: the
+        FSM honours a stop only when the WAIT ends, so the server has to keep
+        the stop request up until then. The program must not run on, and the
+        outputs must be parked afterwards."""
+        wait_ticks = 6000000
+        sc.command({'run_seq': fhd_sequence(10).tobytes()}, self.s)
+        sc.command({'set_gpa_zero_words': fhd_park_words}, self.s)
+        program = np.array([mc.insta(mc.IWAIT, wait_ticks),
+                            mc.instb(mc.GATES_LEDS, 0, 0xaa00), # reached only if the stop is lost
+                            mc.insta(mc.IFINISH, 0)], dtype=np.uint32)
+        sc.command({'mar_mem': program.tobytes()}, self.s)
+        self._regstatus()
+        sc.command({'ctrl': 1}, self.s)
+        self._regstatus() # a few bus accesses, for the FSM to get going
+        state_before = self._regstatus()[0] >> 24
+        halted, status, regs = self._halt_and_reset()
+        close_sim(self.s, self.p)
+        trace = read_sim_trace()
+        states = output_states(trace, CSV_FHD)
+        self.assertEqual(state_before, mc.STATE_COUNTDOWN)
+        self.assertTrue(halted)
+        self.assertEqual(status, {})
+        self.assertEqual(regs[0] >> 24, mc.STATE_IDLE)
+        self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        self.assertEqual([s for _, s in output_states(trace, CSV_LEDS)], [(0,)])
+        zero, values = (FHD_ZERO,) * 4, (0x1111, 0x2222, 0x3333, 0x4444)
+        self.assertEqual([s for _, s in states], park_states(zero, values) + park_states(values, zero)[1:])
+        # parked after the WAIT had ended, not during it
+        self.assertGreater(states[5][0], wait_ticks)
+
+    def test_halt_program_without_wait(self):
+        """halt_and_reset while the FSM runs a program with no WAIT, TRIG or
+        FINISH anywhere in its instruction memory. The FSM never looks at the
+        stop request there, so the server has to end the program itself. It
+        must say so, the outputs must be parked, and nothing may run on."""
+        sc.command({'run_seq': fhd_sequence(10).tobytes()}, self.s)
+        sc.command({'set_gpa_zero_words': fhd_park_words}, self.s)
+        program = np.full(65536, mc.insta(mc.INOP, 0), dtype=np.uint32)
+        for k in range(16): # a new LED value every 4096 ticks, for as long as the program runs
+            program[4096 * k] = mc.instb(mc.GATES_LEDS, 0, (k + 1) << 8)
+        sc.command({'mar_mem': program.tobytes()}, self.s)
+        self._regstatus()
+        sc.command({'ctrl': 1}, self.s)
+        self._regstatus() # a few bus accesses, for the FSM to get going
+        state_before = self._regstatus()[0] >> 24
+        halted, status, regs = self._halt_and_reset()
+        # let the simulator run on for about 35000 ticks: several LED periods
+        sc.command({'test_bus': 5000}, self.s)
+        state_after = self._regstatus()[0] >> 24
+        close_sim(self.s, self.p)
+        trace = read_sim_trace()
+        leds = output_states(trace, CSV_LEDS)
+        states = output_states(trace, CSV_FHD)
+        self.assertEqual(state_before, mc.STATE_RUN)
+        self.assertTrue(halted)
+        self.assertNotIn('errors', status)
+        self.assertEqual(len(status.get('warnings', [])), 1)
+        self.assertIn('instruction memory', status['warnings'][0])
+        self.assertEqual(regs[0] >> 24, mc.STATE_IDLE)
+        self.assertEqual(state_after, mc.STATE_IDLE)
+        self.assertEqual(regs[2], 0, "status latch after the park: 0x{:x}".format(regs[2]))
+        self.assertGreater(len(leds), 3) # the program did run
+        self.assertEqual(leds[-1][1], (0,)) # and its last LED value was cleared for good
+        zero, values = (FHD_ZERO,) * 4, (0x1111, 0x2222, 0x3333, 0x4444)
+        self.assertEqual([s for _, s in states], park_states(zero, values) + park_states(values, zero)[1:])
+        self.assertGreater(states[5][0], leds[-1][0]) # parked after the program had ended
 
 if __name__ == "__main__":
     unittest.main()
