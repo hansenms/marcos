@@ -145,10 +145,14 @@ private:
 class iface {
 public:
 	static constexpr unsigned default_max_request_mib = 160;
-	iface(unsigned port = 11111, unsigned max_request_mib = default_max_request_mib);
+	/// @param listen_address IPv4 address to listen on, in dotted
+	/// notation; null listens on all interfaces. With port 0 the
+	/// system chooses a free port, which the "Listening on" line reports.
+	iface(unsigned port = 11111, unsigned max_request_mib = default_max_request_mib,
+	      const char *listen_address = nullptr);
 
 	/// @brief Set up socket
-	void init(unsigned port = 11111);
+	void init(unsigned port = 11111, const char *listen_address = nullptr);
 	/// @brief Run request-response loop
 	void run_stream(); // main
 	/// @brief Unpack and act on each received packet, calling

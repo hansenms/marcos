@@ -66,7 +66,11 @@ public:
 	/// @param stream_clock time source for the TX streaming time
 	/// rules; null selects the monotonic clock (see
 	/// tx_stream_clock.hpp). Not owned.
-	explicit hardware(bool enable_tx_stream = false, tx_stream_clock *stream_clock = nullptr);
+	/// @param emulated_mem_file file that stands in for the
+	/// memory-mapped devices when not compiled for the ARM; null
+	/// selects the default path. Ignored on the ARM.
+	explicit hardware(bool enable_tx_stream = false, tx_stream_clock *stream_clock = nullptr,
+	                  const char *emulated_mem_file = nullptr);
 	~hardware();
 
 	int run_request(server_action &sa, tx_stream_ingress *tx_stream = nullptr);
@@ -77,7 +81,7 @@ public:
 	/// @brief Set up shared memory, control registers etc; these
 	/// aspects are not client-configurable. If compiled on x86,
 	/// just mimics the shared memory.
-	void init_mem();
+	void init_mem(const char *emulated_mem_file = nullptr);
 
 	/// @brief Halt the FSM, interrupting any ongoing sequence and/or readout in progress
 	void halt(bool discard_pending_rx = true);

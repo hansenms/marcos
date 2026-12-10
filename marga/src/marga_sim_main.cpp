@@ -30,6 +30,7 @@ extern "C" {
 #include <iostream>
 #include <string_view>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 unsigned SERVER_VERSION_UINT;
@@ -68,15 +69,21 @@ static void usage(std::ostream &out) {
 	    << "  --experimental-tx-streaming-gpa-fhdo  accept TX streaming runs, as marcos_server does with this flag\n"
 	    << "  --max-request-mib 32..160  complete legacy request limit in MiB, including MessagePack framing"
 	    << " (default " << iface::default_max_request_mib << ")\n"
+	    << "  --listen ADDRESS           IPv4 address to listen on (default 127.0.0.1)\n"
+	    << "  --port PORT                TCP port; 0 lets the system choose one (default 11111)\n"
+	    << "  --mem-file PATH            existing file that stands in for the device memory"
+	    << " (default /tmp/marcos_server_mem)\n"
 	    << "  --max-sim-cycles N         simulated-time limit in clock cycles; 0 removes it"
 	    << " (default " << marga_model::DEFAULT_MAX_CYCLES << ")\n"
+	    << "The \"Listening on\" line on stderr reports the address and port in use.\n"
 	    << "Exit status 3: the simulated-time limit was reached.\n";
 }
 
 int main(int argc, char *argv[]) {
 	bool tx_stream = false;
-	unsigned long long max_request_mib = iface::default_max_request_mib;
+	unsigned long long max_request_mib = iface::default_max_request_mib, port = 11111;
 	unsigned long long max_cycles = marga_model::DEFAULT_MAX_CYCLES;
+	const char *listen_address = "127.0.0.1", *mem_file = nullptr;
 	// Everything that is not an option goes to the model (dump type and paths), as before.
 	std::vector<char *> model_args{argv[0]};
 	for (int i = 1; i < argc; ++i) {
@@ -91,11 +98,20 @@ int main(int argc, char *argv[]) {
 				std::cerr << "Use --max-request-mib with an integer from 32 to 160.\n";
 				return 2;
 			}
+		} else if (arg == "--port" && has_value) {
+			if (!parse_number(argv[++i], 0, 65535, port)) {
+				std::cerr << "Use --port with an integer from 0 to 65535.\n";
+				return 2;
+			}
 		} else if (arg == "--max-sim-cycles" && has_value) {
 			if (!parse_number(argv[++i], 0, 1000000000000000ull, max_cycles)) {
 				std::cerr << "Use --max-sim-cycles with an integer from 0 (no limit) to 10^15.\n";
 				return 2;
 			}
+		} else if (arg == "--listen" && has_value) {
+			listen_address = argv[++i];
+		} else if (arg == "--mem-file" && has_value) {
+			mem_file = argv[++i];
 		} else {
 			usage(arg == "--help" ? std::cout : std::cerr);
 			return arg == "--help" ? 0 : 2;
@@ -110,10 +126,16 @@ int main(int argc, char *argv[]) {
 
 	std::cout << "MaRCoS server + MARGA sim model, version " << SERVER_VERSION_STR << std::endl;
 
-	mm = new marga_model(int(model_args.size()), model_args.data(), max_cycles);
 	sim_stream_clock stream_clock;
-	hw = new hardware(tx_stream, &stream_clock);
-	ifa = new iface(11111, unsigned(max_request_mib));
+	try {
+		mm = new marga_model(int(model_args.size()), model_args.data(), max_cycles);
+		hw = new hardware(tx_stream, &stream_clock, mem_file);
+	} catch (const std::runtime_error &error) {
+		// An output or memory file that cannot be opened.
+		std::cerr << error.what() << std::endl;
+		return 1;
+	}
+	ifa = new iface(unsigned(port), unsigned(max_request_mib), listen_address);
 	ifa->run_stream();
 	const bool failed = mm->failure() != nullptr;
 

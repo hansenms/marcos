@@ -236,12 +236,12 @@ void server_action::emergency_stop() {
 	// exit(EXIT_FAILURE);
 }
 
-iface::iface(unsigned port, unsigned max_request_mib) :
+iface::iface(unsigned port, unsigned max_request_mib, const char *listen_address) :
 	_request_limit(std::size_t(max_request_mib) * 1024 * 1024) {
-	init(port);
+	init(port, listen_address);
 }
 
-void iface::init(unsigned port) {
+void iface::init(unsigned port, const char *listen_address) {
 	if ((_server_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
 		perror("socket failed");
 		exit(EXIT_FAILURE);
@@ -256,6 +256,10 @@ void iface::init(unsigned port) {
 
 	_address.sin_family = AF_INET;
 	_address.sin_addr.s_addr = INADDR_ANY;
+	if (listen_address && inet_pton(AF_INET, listen_address, &_address.sin_addr) != 1) {
+		fprintf(stderr, "invalid IPv4 listen address: %s\n", listen_address);
+		exit(EXIT_FAILURE);
+	}
 	_address.sin_port = htons(port);
 	_addrlen = sizeof(_address);
 
@@ -267,6 +271,13 @@ void iface::init(unsigned port) {
 	if (listen(_server_fd, 10)) {
 		perror("listen failed");
 		exit(EXIT_FAILURE);
+	}
+
+	if (port == 0) {
+		// The system chose the port: report the one that was bound.
+		sockaddr_in chosen{};
+		socklen_t chosen_size = sizeof(chosen);
+		if (getsockname(_server_fd, (struct sockaddr *)&chosen, &chosen_size) == 0) port = ntohs(chosen.sin_port);
 	}
 
 	fprintf(stderr, "Listening on %s:%u\n", inet_ntoa(_address.sin_addr), port);

@@ -18,10 +18,10 @@ extern marga_model *mm;
 // #define debug_printf(...) printf(__VA_ARGS__)
 #define debug_printf(...)
 
-hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock) :
+hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock, const char *emulated_mem_file) :
     _tx_stream_enabled(enable_tx_stream),
     _tx_stream_clock(stream_clock ? stream_clock : &_wall_clock) {
-	init_mem();
+	init_mem(emulated_mem_file);
 }
 
 hardware::~hardware() {
@@ -872,23 +872,23 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 	return problems;
 }
 
-void hardware::init_mem() {
+void hardware::init_mem(const char *emulated_mem_file) {
 #ifdef __arm__
 	int fd = open("/dev/mem", O_RDWR);
 	if (fd < 0) {
 		throw hw_error("failed to access memory device - check sudo permissions and/or platform");
 	}
 #else
-	char tempfile[100] = "/tmp/marcos_server_mem";
+	const char *tempfile = emulated_mem_file ? emulated_mem_file : "/tmp/marcos_server_mem";
 
 	int fd = open(tempfile, O_RDWR);
 	if (fd < 0) {
 		char errstr[1024];
 		size_t filesize_KiB = 4 * END_OFFSET / EMU_PAGESIZE; // 4 because 4 KiB / page
-		sprintf(errstr, "Failed to open simulated memory device.\n"
-		                "Check whether %s exists, and if not create it using:\n"
-		                "fallocate -l %ldKiB %s",
-		        tempfile, filesize_KiB, tempfile);
+		snprintf(errstr, sizeof(errstr), "Failed to open simulated memory device.\n"
+		                                 "Check whether %s exists, and if not create it using:\n"
+		                                 "fallocate -l %ldKiB %s",
+		         tempfile, filesize_KiB, tempfile);
 		throw hw_error(errstr);
 	}
 #endif
