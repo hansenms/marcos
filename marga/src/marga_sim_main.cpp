@@ -67,6 +67,12 @@ static void usage(std::ostream &out) {
 	    << "  DUMPTYPE is csv, fst or both; run without arguments for examples.\n"
 	    << "Options:\n"
 	    << "  --experimental-tx-streaming-gpa-fhdo  accept TX streaming runs, as marcos_server does with this flag\n"
+	    << "  --tx-stream-rx-flush-ms 0.." << hardware::max_tx_stream_rx_flush_ms
+	    << "  in a TX streaming run, send the received pairs that are waiting as a partial Rx chunk\n"
+	    << "                             once the first of them has waited this long in simulated FPGA time, as"
+	    << " marcos_server\n"
+	    << "                             does on its clock (default 0: a chunk is sent when it holds 4096 pairs or"
+	    << " the run has ended)\n"
 	    << "  --max-request-mib 32..160  complete legacy request limit in MiB, including MessagePack framing"
 	    << " (default " << iface::default_max_request_mib << ")\n"
 	    << "  --listen ADDRESS           IPv4 address to listen on (default 127.0.0.1)\n"
@@ -86,6 +92,7 @@ int main(int argc, char *argv[]) {
 	bool tx_stream = false;
 	unsigned long long max_request_mib = iface::default_max_request_mib, port = 11111;
 	unsigned long long max_cycles = marga_model::DEFAULT_MAX_CYCLES, stall_at = 0, stall_cycles = 0;
+	unsigned long long rx_flush_ms = 0;
 	const char *listen_address = "127.0.0.1", *mem_file = nullptr;
 	// Everything that is not an option goes to the model (dump type and paths), as before.
 	std::vector<char *> model_args{argv[0]};
@@ -99,6 +106,12 @@ int main(int argc, char *argv[]) {
 		} else if (arg == "--max-request-mib" && has_value) {
 			if (!parse_number(argv[++i], 32, 160, max_request_mib)) {
 				std::cerr << "Use --max-request-mib with an integer from 32 to 160.\n";
+				return 2;
+			}
+		} else if (arg == "--tx-stream-rx-flush-ms" && has_value) {
+			if (!parse_number(argv[++i], 0, hardware::max_tx_stream_rx_flush_ms, rx_flush_ms)) {
+				std::cerr << "Use --tx-stream-rx-flush-ms with an integer from 0 to "
+				          << hardware::max_tx_stream_rx_flush_ms << ".\n";
 				return 2;
 			}
 		} else if (arg == "--port" && has_value) {
@@ -130,6 +143,10 @@ int main(int argc, char *argv[]) {
 			return arg == "--help" ? 0 : 2;
 		}
 	}
+	if (rx_flush_ms && !tx_stream) {
+		std::cerr << "--tx-stream-rx-flush-ms applies to TX streaming: give --experimental-tx-streaming-gpa-fhdo too.\n";
+		return 2;
+	}
 
 	// Global version string creation
 	std::stringstream sv;
@@ -138,12 +155,13 @@ int main(int argc, char *argv[]) {
 	SERVER_VERSION_STR = sv.str();
 
 	std::cout << "MaRCoS server + MARGA sim model, version " << SERVER_VERSION_STR << std::endl;
+	if (rx_flush_ms) std::cout << "TX streaming Rx flush interval: " << rx_flush_ms << " ms" << std::endl;
 
 	sim_stream_clock stream_clock;
 	try {
 		mm = new marga_model(int(model_args.size()), model_args.data(), max_cycles);
 		mm->stall(stall_at, stall_cycles);
-		hw = new hardware(tx_stream, &stream_clock, mem_file);
+		hw = new hardware(tx_stream, &stream_clock, mem_file, unsigned(rx_flush_ms));
 	} catch (const std::runtime_error &error) {
 		// An output or memory file that cannot be opened.
 		std::cerr << error.what() << std::endl;

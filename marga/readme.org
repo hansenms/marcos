@@ -66,7 +66,7 @@
    =marga_sim= listens on 127.0.0.1, port 11111.
    Options before or after the dump arguments change that and the other fixed resources, so that several simulators can run side by side: =--listen ADDRESS=, =--port PORT= (0 lets the system choose a port; the =Listening on= line on stderr reports it) and =--mem-file PATH= (the file standing in for the hardware memory space).
    =--max-sim-cycles N= sets the simulated-time limit (default 100 million clock cycles, 0 for no limit); when it is reached the model stops, every reply carries an error and the exit status is 3.
-   =--experimental-tx-streaming-gpa-fhdo= and =--max-request-mib= work as in =marcos_server=; see =docs/tx_streaming.md=.
+   =--experimental-tx-streaming-gpa-fhdo=, =--tx-stream-rx-flush-ms= and =--max-request-mib= work as in =marcos_server=; see =docs/tx_streaming.md=. The flush interval is simulated FPGA time.
    Run =marga_sim --help= for the list.
 
 

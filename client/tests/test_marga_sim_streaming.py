@@ -19,6 +19,7 @@ accesses the bus. Three consequences for what these tests can show:
 - Programs are short: ten million clock cycles or so at most.
 - A moment inside a run is found through the receiver, not through the wall clock: the
   server sends a chunk for every 4096 pairs, which the model produces at a programmed rate.
+  (With --tx-stream-rx-flush-ms it also sends what has waited that long: ReceiveFlushTests.)
 - A server that stalls costs no simulated time: the FPGA model stands still with it. The
   FINISH sentinel behind the committed instructions therefore never acts by itself, the
   server always stops the FPGA first. The simulator's ``--stall-at`` and ``--stall-cycles``
@@ -33,6 +34,7 @@ import warnings
 
 import numpy as np
 
+import marcos_client.server_comms as sc
 from marcos_client.experiment import Experiment
 from marcos_client.incremental import plan_incremental
 from marcos_client.marcos_config import GradBoard, MarcosConfig
@@ -41,8 +43,8 @@ from marcos_client.tx_stream import (
 )
 
 from test_marga_sim import (
-    FINISH, GRADIENTS, GRADIENT_ZERO, MARGA_SIM, TX_STREAMING, leds, output, pack, set_gradients, simulator,
-    ticks_of, wait,
+    FINISH, GRADIENTS, GRADIENT_ZERO, MARGA_SIM, TX_STREAMING, leds, output, pack, run_outside_server, set_gradients,
+    simulator, ticks_of, wait,
 )
 
 
@@ -964,6 +966,356 @@ class ReceiveTests(StreamingTestCase):
             result = self.stream(sim, self.RECOVERY, ring=False)
             self.assert_completed(result)
             self.assertEqual(result.verified_pairs, (0, 0))
+            self.assertEqual(sim.close(), 0)
+
+
+RX_FLUSH = '--tx-stream-rx-flush-ms'
+CYCLES_PER_MS = 122_880  # the FPGA clock is 122.88 MHz
+
+
+def window_block(number, window, period):
+    """One block of ``period`` clock cycles that begins with a receive window of ``window``.
+
+    TX0 and TX1 carry the number of the block, which the receiver model copies into every
+    pair of the window. The block starts with ten words of one clock cycle each, so that
+    the refill guard of the server, which does not count the nine words behind the one the
+    FPGA is at, loses nothing of the long WAIT at the end of the block before."""
+    return [output(5, number), output(8, 0x4000 | number), *[0] * 8, output(16, RX_ON), wait(window - 4),
+            output(16, RX_RELEASED), wait(period - window - 14)]
+
+
+def pairs_by_chunk(chunks, name='rx0_i'):
+    return [len(chunk.get(name, ())) for chunk in chunks]
+
+
+def all_samples(chunks):
+    return {name: [value for chunk in chunks for value in chunk.get(name, ())]
+            for name in ('rx0_i', 'rx0_q', 'rx1_i', 'rx1_q')}
+
+
+class ReceiveFlushOptionTests(StreamingTestCase):
+    """The option --tx-stream-rx-flush-ms of marga_sim, and what the server says about it."""
+
+    def test_option_is_checked_as_the_other_options_are(self):
+        usage = run_outside_server('--help')
+        self.assertEqual(usage.returncode, 0)
+        self.assertIn(RX_FLUSH + ' 0..1000', usage.stdout)
+        values = ([], ['1001'], ['-1'], ['x'], ['2.5'], [''], ['5ms'])
+        refused = [[TX_STREAMING, RX_FLUSH, *value] for value in values]
+        # The interval is a property of TX streaming runs; without them it is refused.
+        refused += [[RX_FLUSH], [RX_FLUSH, '5']]
+        for options in refused:
+            result = run_outside_server('--port', '0', *options)
+            self.assertEqual(result.returncode, 2, options)
+            self.assertIn(RX_FLUSH, result.stderr, options)
+            self.assertNotRegex(result.stderr, r'Listening on [0-9.]+:\d+', options)
+
+    def test_capability_reply_says_whether_the_flush_is_on(self):
+        park_words = [0x00088000, 0x00098000, 0x000A8000, 0x000B8000]
+        general = {'protocol': 'TXS1', 'max_words': 16_777_216, 'max_frame_words': 16_384,
+                   'min_start_ticks': 6_250_000, 'park_words': park_words}
+        ring = {**general, 'protocol': 'TXS2', 'max_words': 67_108_864, 'buffer_words': 1_048_576,
+                'max_prefill_words': 65_531}
+        for options, interval in (((), 0), ((RX_FLUSH, '0'), 0), ((RX_FLUSH, '5'), 5), ((RX_FLUSH, '1000'), 1000)):
+            with self.subTest(options=options), simulator(TX_STREAMING, *options) as sim:
+                modes = sim.request({'resident_tx_modes': 0})[0]['resident_tx_modes']
+                # One new key next to the entries that a client reads. Those are as they were,
+                # and the client of this tree, which knows nothing of the key, reads them.
+                self.assertEqual(modes, {'version': 1, 'general': general, 'general_ring': ring,
+                                         'rx_flush_ms': interval})
+                for prefer_ring in (False, True):
+                    with sim.connect() as sock:
+                        capabilities = query_tx_stream(sock, prefer_ring=prefer_ring)
+                    self.assertEqual((capabilities.protocol, capabilities.idle),
+                                     ('TXS2' if prefer_ring else 'TXS1', True))
+                self.assertEqual(sim.close(), 0)
+                self.assertEqual('TX streaming Rx flush interval' in sim.stdout, interval > 0)
+        # An interval of zero is no flush, and is accepted without TX streaming too.
+        with simulator(RX_FLUSH, '0') as sim:
+            self.assertNotIn('resident_tx_modes', sim.request({'resident_tx_modes': 0})[0])
+            self.assertEqual(sim.close(), 0)
+
+
+class ReceiveFlushTests(StreamingTestCase):
+    """Partial Rx chunks by time: a server started with --tx-stream-rx-flush-ms N sends the pairs
+    that are waiting once the first of them has waited N ms, instead of only when it has 4096.
+
+    In marga_sim the N ms are simulated FPGA time, which the client cannot read. What these
+    tests observe instead:
+
+    - Which pairs share a chunk. The receiver model produces pairs at a programmed rate, on
+      the clock cycle, so the pairs of one chunk say how long the server collected them.
+    - What had arrived when the client sent a later piece of the program. The server takes a
+      piece only while the simulated FPGA still has committed instructions to run, so a
+      completed run means that the piece, and what the client waited for, came before that.
+    """
+
+    def flush_info(self, result):
+        """(interval in ms, partial chunks sent by time) from the status of a run with the flush on."""
+        found = re.search(r'rx time flush: interval=(\d+) ms, partial chunks sent=(\d+)',
+                          ' '.join(result.status.get('infos', [])))
+        self.assertIsNotNone(found, result.status)
+        return int(found[1]), int(found[2])
+
+    def assert_no_flush(self, result):
+        self.assertNotIn('rx time flush', ' '.join(result.status.get('infos', [])))
+
+    def assert_quiet(self, result):
+        """Completed, and no warning: the server says so when it cannot set TCP_NODELAY."""
+        self.assert_completed(result)
+        self.assertEqual(result.status.get('warnings', []), [])
+
+    # --- Sparse windows ------------------------------------------------------------------
+
+    # A window of 136 pairs on receiver 0 (68 on receiver 1) every 400,000 clock cycles
+    # (3.26 ms): the readouts of a slow scan, about nine times closer together than on the
+    # board. The 28 windows hold 3808 pairs, fewer than one full chunk.
+    WINDOW, PERIOD, INTERVAL_MS = 13_600, 400_000, 3
+    PREFIX_BLOCKS, TAIL_BLOCKS = 16, 12
+    # The piece with block b leaves the client when all of window b - LEAD has arrived.
+    LEAD = 6
+
+    @classmethod
+    def block(cls, number):
+        return window_block(number, cls.WINDOW, cls.PERIOD)
+
+    def sparse_run(self, sim, *, ring, wait_for_windows):
+        blocks = self.PREFIX_BLOCKS + self.TAIL_BLOCKS
+        per_window = self.WINDOW // RX_RATES_SET[0], self.WINDOW // RX_RATES_SET[1]
+        prefix = [*receivers(), *(word for number in range(1, self.PREFIX_BLOCKS + 1) for word in self.block(number))]
+        pieces = [self.block(number) for number in range(self.PREFIX_BLOCKS + 1, blocks + 1)]
+        pieces[-1] = pieces[-1] + [output(5, 0), output(8, 0), FINISH]
+        program = prefix + [word for piece in pieces for word in piece]
+        self.assertEqual(ticks_of(self.block(1)), self.PERIOD)
+        self.assertGreaterEqual(ticks_of(prefix), 6_250_000)
+        self.assertEqual(per_window, (136, 68))
+        self.assertLess(blocks * per_window[0], 4096)
+
+        chunks, sent_after = [], []
+        arrived = [Event() for _ in range(blocks)]  # window k + 1 is complete at the client
+
+        def on_rx(index, samples):
+            chunks.append(samples)
+            complete = sum(pairs_by_chunk(chunks)) // per_window[0]
+            for event in arrived[:complete]:
+                event.set()
+
+        def tail():
+            for block, piece in enumerate(pieces, self.PREFIX_BLOCKS + 1):
+                if wait_for_windows and not arrived[block - self.LEAD - 1].wait(30):
+                    raise RuntimeError(f'Window {block - self.LEAD} did not arrive while the program was incomplete.')
+                sent_after.append(len(chunks))
+                yield pack(piece)
+
+        try:
+            result = self.stream(sim, prefix, ring=ring, tail=tail(), capacity_words=len(program),
+                                 expected_pairs=(blocks * per_window[0], blocks * per_window[1]), on_rx=on_rx)
+        finally:
+            for event in arrived:  # a run that ended early leaves nothing waiting in tail()
+                event.set()
+        return result, chunks, sent_after, program
+
+    def test_each_sparse_window_arrives_during_the_run(self):
+        blocks = self.PREFIX_BLOCKS + self.TAIL_BLOCKS
+        self.assertGreater(self.INTERVAL_MS * CYCLES_PER_MS, self.WINDOW)
+        self.assertLess(self.INTERVAL_MS * CYCLES_PER_MS, self.PERIOD - self.WINDOW)
+
+        # Without the option, as today: everything in one chunk when the run has ended.
+        # (A client that waited for a window before it sent the next piece would wait in
+        # vain, and the run would end on the refill deadline.)
+        with simulator(TX_STREAMING) as sim:
+            result, chunks, _, _ = self.sparse_run(sim, ring=True, wait_for_windows=False)
+            self.assert_quiet(result)
+            self.assert_no_flush(result)
+            self.assertEqual(pairs_by_chunk(chunks), [blocks * 136])
+            self.assertEqual(sim.close(), 0)
+        unflushed = all_samples(chunks)
+
+        for ring in (False, True):
+            with self.subTest(ring=ring), simulator(TX_STREAMING, RX_FLUSH, str(self.INTERVAL_MS)) as sim:
+                result, chunks, sent_after, program = self.sparse_run(sim, ring=ring, wait_for_windows=True)
+                self.assert_quiet(result)
+                # One chunk for every window, and nothing but that window in it. So the server
+                # sent each window after its last pair (13,600 clock cycles, 0.11 ms, after
+                # its first) and before the first pair of the next one (400,000 clock cycles,
+                # 3.26 ms): the interval is 3 ms.
+                self.assertEqual(pairs_by_chunk(chunks), [136] * blocks)
+                self.assertEqual(pairs_by_chunk(chunks, 'rx1_q'), [68] * blocks)
+                for number, chunk in enumerate(chunks, 1):
+                    self.assertEqual({name: {value >> 16 for value in values} for name, values in chunk.items()},
+                                     {'rx0_i': {number}, 'rx0_q': {0}, 'rx1_i': {0}, 'rx1_q': {0x4000 | number}})
+                self.assertEqual(self.flush_info(result), (self.INTERVAL_MS, blocks))
+                # During the run, before later pieces of the program: the piece with block b
+                # left the client after window b - 6 had arrived, and the server had it in
+                # time, so that window arrived before block b began, less than six periods
+                # (19.5 ms of FPGA time) after its own beginning. The piece that ends the
+                # program left with windows still to come.
+                self.assertEqual(len(sent_after), self.TAIL_BLOCKS)
+                for block, arrived in enumerate(sent_after, self.PREFIX_BLOCKS + 1):
+                    self.assertGreaterEqual(arrived, block - self.LEAD)
+                self.assertLess(sent_after[-1], blocks)
+                # The same pairs, in the same order, as without the option.
+                self.assertEqual(all_samples(chunks), unflushed)
+                self.assert_idle(sim)
+                self.assertEqual(sim.close(), 0)
+                rows = sim.output_rows()
+                behind, _, programmed = self.assert_program_rows(rows, program)
+                self.assertEqual(sum(row[RX0_ENABLED] > before[RX0_ENABLED]
+                                     for before, row in zip(programmed, programmed[1:])), blocks)
+                self.assertEqual(len(rows), behind + 1)
+                self.assert_parked(rows, behind, channels=())
+
+    # --- The interval, counted in pairs ----------------------------------------------------
+
+    def test_interval_is_simulated_fpga_time(self):
+        # Receiver 0 is on for two million clock cycles and produces a pair every 1000. A
+        # chunk leaves when its first pair has waited N ms: it holds that pair and those of
+        # the N * 122,880 clock cycles behind it, one more than fit into the interval. One
+        # pair more than that would be a chunk that left up to 1000 clock cycles (8 us) late.
+        rate, on = 1000, 2_000_000
+        program = [*receivers((rate, 2 * rate)), output(5, 0x0123), output(16, RX_ON), wait(on - 4),
+                   output(16, RX_RELEASED), wait(600_000), output(5, 0), FINISH]
+        pairs = on // rate, on // (2 * rate)
+        for ring, interval in ((False, 2), (True, 1), (True, 2), (True, 4)):
+            with self.subTest(ring=ring, interval=interval), simulator(TX_STREAMING, RX_FLUSH, str(interval)) as sim:
+                chunks = []
+                result = self.stream(sim, program, ring=ring, expected_pairs=pairs,
+                                     on_rx=lambda index, samples: chunks.append(samples))
+                self.assert_quiet(result)
+                per_chunk = interval * CYCLES_PER_MS // rate + 1
+                sizes = pairs_by_chunk(chunks)
+                self.assertEqual(len(sizes), pairs[0] // per_chunk + 1, sizes)
+                for size in sizes[:-1]:
+                    self.assertIn(size, (per_chunk, per_chunk + 1), sizes)
+                # What was left when the receiver went off waited its N ms too, and left
+                # before the run ended 600,000 clock cycles (4.9 ms) later.
+                self.assertEqual(self.flush_info(result), (interval, len(sizes)))
+                self.assertEqual(all_samples(chunks)['rx0_i'], [0x0123 << 16] * pairs[0])
+                self.assertEqual(sum(pairs_by_chunk(chunks, 'rx1_i')), pairs[1])
+                self.assertEqual(sim.close(), 0)
+
+    # --- One receiver ------------------------------------------------------------------------
+
+    def test_pairs_of_receiver_1_alone_are_flushed(self):
+        # Pairs are waiting when either receiver has some. Two windows of 68 pairs on
+        # receiver 1 with receiver 0 off, 400,000 clock cycles apart: with an interval of
+        # 1 ms each window leaves in a chunk of its own, which has no entry for receiver 0.
+        # (A server that looked at receiver 0 only would send both when the run has ended.)
+        window, gap = 13_600, 400_000
+        rx1_on = RX_RELEASED | 0x200
+        program = [*receivers(), output(8, 0x4321), output(16, rx1_on), wait(window - 4), output(16, RX_RELEASED),
+                   wait(gap), output(16, rx1_on), wait(window - 4), output(16, RX_RELEASED), wait(gap),
+                   output(8, 0), FINISH]
+        per_window = window // RX_RATES_SET[1]
+        for ring in (False, True):
+            with self.subTest(ring=ring), simulator(TX_STREAMING, RX_FLUSH, '1') as sim:
+                chunks = []
+                result = self.stream(sim, program, ring=ring, expected_pairs=(0, 2 * per_window),
+                                     on_rx=lambda index, samples: chunks.append(samples))
+                self.assert_quiet(result)
+                self.assertEqual([sorted(chunk) for chunk in chunks], [['rx1_i', 'rx1_q']] * 2)
+                self.assertEqual(pairs_by_chunk(chunks, 'rx1_q'), [per_window] * 2)
+                self.assertEqual(self.flush_info(result), (1, 2))
+                self.assertEqual({value >> 16 for value in all_samples(chunks)['rx1_q']}, {0x4321})
+                self.assertEqual(sim.close(), 0)
+
+    # --- Credit updates ----------------------------------------------------------------------
+
+    SMALL_RING_SIM = CompleteProgramTests.SMALL_RING_SIM
+
+    @unittest.skipUnless(SMALL_RING_SIM.exists(), f'{SMALL_RING_SIM} is not built')
+    def test_flushed_chunks_between_credit_updates(self):
+        # On TXS2 one thread of the server sends the Rx chunks and the credit updates. The
+        # program of CompleteProgramTests.test_program_of_more_than_two_staging_rings, 2.3
+        # times around the small staging ring, here with receiver 0 on from its first block
+        # to its last at 4000 clock cycles per pair: 2099 pairs, fewer than one full chunk.
+        # With an interval of 1 ms they leave by time, 31 or 32 at once, while credit goes
+        # out as the FPGA empties the ring, and the run completes with every pair.
+        rate, interval = 4000, 1
+        slow, fast = [190] * 32_766, [28] * 60_000
+        blocks = [word for block, ticks in enumerate(slow) for word in (leds(block % 255 + 1), wait(ticks))]
+        blocks += [word for block, ticks in enumerate(fast) for word in (leds(block % 255 + 1), wait(ticks), 0, 0)]
+        program = [*receivers((rate, rate)), output(16, RX_RELEASED | 0x100), *blocks, output(16, RX_RELEASED),
+                   leds(0), FINISH]
+        startup, piece = 66_000, 5_000
+        tail = [pack(program[at:at + piece]) for at in range(startup, len(program), piece)]
+        pairs = (1 + ticks_of(blocks)) // rate
+        per_chunk = interval * CYCLES_PER_MS // rate + 1
+        self.assertGreaterEqual(ticks_of(program[:65_531]), 6_250_000)
+        self.assertLess(pairs, 4096)
+        with simulator(TX_STREAMING, RX_FLUSH, str(interval), binary=self.SMALL_RING_SIM) as sim:
+            chunks = []
+            result = self.stream(sim, program[:startup], ring=True, tail=iter(tail), capacity_words=len(program),
+                                 expected_pairs=(pairs, 0), on_rx=lambda index, samples: chunks.append(samples))
+            self.assert_quiet(result)
+            credits = int(re.search(r'credit updates sent: (\d+)', ' '.join(result.status['infos']))[1])
+            self.assertGreaterEqual(credits, (len(program) - 131_072) // 16_384)
+            sizes = pairs_by_chunk(chunks)
+            self.assertEqual(sum(sizes), pairs)
+            for size in sizes[:-1]:
+                self.assertIn(size, (per_chunk, per_chunk + 1), sizes)
+            self.assertGreaterEqual(len(sizes), pairs // (per_chunk + 1))
+            # All by time, but for what the server found after the FPGA had stopped.
+            self.assertIn(self.flush_info(result), ((interval, len(sizes)), (interval, len(sizes) - 1)))
+            self.assert_idle(sim)
+            self.assertEqual(sim.close(), 0)
+
+    # --- Dense receive data ------------------------------------------------------------------
+
+    def test_dense_receive_data_still_fills_its_chunks(self):
+        # Receiver 0 at a pair every 25 clock cycles fills a chunk of 4096 in 0.83 ms, before
+        # an interval of 2 ms is over: 14,000 pairs leave as three full chunks, as without
+        # the option. The interval is for what is left: the rest of the burst, and a window
+        # of 136 pairs 3.3 ms later, each in a chunk of its own instead of both at the end.
+        rate, burst, window, gap = 25, 350_000, 3400, 400_000
+        program = [*receivers((rate, 8 * rate)), output(5, 0x0111), output(16, RX_ON), wait(burst - 4),
+                   output(16, RX_RELEASED), output(5, 0x0222), wait(gap), output(16, RX_ON), wait(window - 4),
+                   output(16, RX_RELEASED), wait(gap), output(5, 0), FINISH]
+        pairs = (burst + window) // rate, (burst + window) // (8 * rate)
+        runs = {}
+        for interval in (0, 2):
+            options = (RX_FLUSH, str(interval)) if interval else ()
+            with simulator(TX_STREAMING, *options) as sim:
+                chunks = []
+                result = self.stream(sim, program, ring=True, expected_pairs=pairs,
+                                     on_rx=lambda index, samples: chunks.append(samples))
+                self.assert_quiet(result)
+                self.assertEqual(sim.close(), 0)
+                runs[interval] = result, chunks
+        result, chunks = runs[0]
+        self.assert_no_flush(result)
+        sizes = pairs_by_chunk(chunks)
+        self.assertEqual(len(sizes), 4, sizes)
+        result, chunks = runs[2]
+        flushed = pairs_by_chunk(chunks)
+        self.assertEqual(len(flushed), 5, flushed)
+        for size in sizes[:3] + flushed[:3]:
+            self.assertGreaterEqual(size, 4096)
+            self.assertLess(size, 4096 + 1024)  # the server reads at most 1024 pairs in one pass
+        self.assertEqual((sum(flushed[:4]), flushed[4]), (burst // rate, window // rate))
+        self.assertEqual(self.flush_info(result), (2, 2))
+        samples = all_samples(chunks)
+        self.assertEqual(samples['rx0_i'], [0x0111 << 16] * (burst // rate) + [0x0222 << 16] * (window // rate))
+        self.assertEqual(samples, all_samples(runs[0][1]))
+
+    # --- Whole-upload runs -------------------------------------------------------------------
+
+    def test_run_seq_is_not_flushed(self):
+        # Two windows 400,000 clock cycles apart through run_seq with a streamed reply, on a
+        # server with an interval of 1 ms: one chunk at the end, as on a server without it.
+        # The interval belongs to TX streaming runs.
+        program = [*receivers(), *self.block(1), *self.block(2), output(5, 0), output(8, 0), FINISH]
+        with simulator(TX_STREAMING, RX_FLUSH, '1') as sim:
+            with sim.connect() as sock:
+                *chunks, (reply, status) = sc.streamed_command({'run_seq': pack(program)}, sock, stream_response=True)
+            self.assertNotIn('errors', status)
+            self.assertNotIn('rx time flush', ' '.join(status.get('infos', [])))
+            self.assertEqual([(kind, index, len(samples['rx0_i']), len(samples['rx1_i']))
+                              for kind, index, samples in chunks], [(3, 0, 272, 136)])
+            # And without a streamed reply: the pairs are in the reply itself.
+            replies, status = sim.request({'run_seq': pack(program)})
+            self.assertNotIn('errors', status)
+            self.assertEqual((len(replies['run_seq']['rx0_i']), len(replies['run_seq']['rx1_i'])), (272, 136))
             self.assertEqual(sim.close(), 0)
 
 

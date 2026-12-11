@@ -18,9 +18,11 @@ extern marga_model *mm;
 // #define debug_printf(...) printf(__VA_ARGS__)
 #define debug_printf(...)
 
-hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock, const char *emulated_mem_file) :
+hardware::hardware(bool enable_tx_stream, tx_stream_clock *stream_clock, const char *emulated_mem_file,
+                   unsigned tx_stream_rx_flush_ms) :
     _tx_stream_enabled(enable_tx_stream),
-    _tx_stream_clock(stream_clock ? stream_clock : &_wall_clock) {
+    _tx_stream_clock(stream_clock ? stream_clock : &_wall_clock),
+    _tx_stream_rx_flush_ms(std::min<unsigned>(tx_stream_rx_flush_ms, max_tx_stream_rx_flush_ms)) {
 	init_mem(emulated_mem_file);
 }
 
@@ -145,7 +147,7 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		sa.get_command_and_start_reply("resident_tx_modes", status);
 		if (status == 1) {
 			++commands_understood;
-			mpack_start_map(wr, 3);
+			mpack_start_map(wr, 4);
 			mpack_write_kv(wr, "version", 1);
 			mpack_write_cstr(wr, "general");
 			mpack_start_map(wr, 5);
@@ -171,6 +173,10 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			for (const auto word : tx_stream_ingress::park_words) mpack_write_u32(wr, word);
 			mpack_finish_array(wr);
 			mpack_finish_map(wr);
+			// Flush interval for partial RX chunks in a streamed run, in ms; 0: off.
+			// A key of its own, next to the protocol entries: clients that do not
+			// know it read the entries they know and are not affected.
+			mpack_write_kv(wr, "rx_flush_ms", uint32_t(_tx_stream_rx_flush_ms));
 			mpack_finish_map(wr);
 		}
 	}
@@ -393,6 +399,17 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 		size_t pool_low_watermark = rx_chunk_free_pool.size();
 		unsigned pool_empty_count = 0;
 
+		// Time flush of partial RX chunks (--tx-stream-rx-flush-ms), in a TX
+		// streaming run only: a chunk also leaves once its first pair has
+		// waited for the flush interval. Measured on the time base of the
+		// refill deadline, with the clock value that each pass of the loop
+		// below reads anyway. 0: off, a chunk leaves when it is full.
+		const std::uint64_t rx_flush_ns =
+		        tx_stream && rx_streaming ? std::uint64_t(_tx_stream_rx_flush_ms) * 1000000 : 0;
+		bool rx_flush_armed = false; // active_chunk holds pairs and rx_flush_from is set
+		std::uint64_t rx_flush_from = 0; // clock value of the pass that found its first pair
+		unsigned rx_time_flushes = 0;
+
 		if (rx_streaming) {
 			rx_streaming_thread = std::thread(rx_stream_thread,
 			                                  sa.get_stream()->fd,
@@ -557,8 +574,23 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			// Read out RX
 			unsigned rx_locs = read_rx(active_chunk->rx0_i, active_chunk->rx0_q,
 			                           active_chunk->rx1_i, active_chunk->rx1_q, rx_reads_per_loop);
-			// Streaming: swap chunk to the send queue when big enough
-			if (rx_streaming && active_chunk->largest_vector_size() >= chunk_threshold) {
+			// Streaming: swap chunk to the send queue when big enough, or, with a
+			// flush interval, when its first pair has waited that long. Nothing
+			// here waits: without a free chunk, or with the lock held by the
+			// sender thread, the pairs stay where they are and the next pass
+			// tries again. While no pair is waiting this is a few comparisons
+			// of local values: no clock read, no lock, no system call.
+			const size_t rx_waiting = rx_streaming ? active_chunk->largest_vector_size() : 0;
+			bool rx_flush_due = false;
+			if (rx_flush_ns && rx_waiting && rx_waiting < chunk_threshold) {
+				if (!rx_flush_armed) {
+					rx_flush_armed = true;
+					rx_flush_from = sample;
+				} else {
+					rx_flush_due = sample - rx_flush_from >= rx_flush_ns;
+				}
+			}
+			if (rx_waiting >= chunk_threshold || rx_flush_due) {
 				std::unique_lock<std::mutex> lock(rx_stream_mtx, std::try_to_lock);
 				if (lock.owns_lock() && !rx_chunk_free_pool.empty()) {
 					rx_chunk_send_queue.push(active_chunk);
@@ -568,6 +600,8 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 					if (free_now < pool_low_watermark) {
 						pool_low_watermark = free_now;
 					}
+					rx_flush_armed = false;
+					if (rx_flush_due) ++rx_time_flushes;
 					lock.unlock();
 					rx_stream_cv.notify_one();
 				} else if (lock.owns_lock()) {
@@ -707,6 +741,11 @@ int hardware::run_request(server_action &sa, tx_stream_ingress *tx_stream) {
 			sprintf(t, "rx chunk pool: size=%zu, low watermark=%zu, empty count=%u",
 			        rx_chunk_pool_size, pool_low_watermark, pool_empty_count);
 			sa.add_info(t);
+			if (rx_flush_ns) {
+				sprintf(t, "rx time flush: interval=%u ms, partial chunks sent=%u",
+				        _tx_stream_rx_flush_ms, rx_time_flushes);
+				sa.add_info(t);
+			}
 		}
 
 		// TODO make sure all the buffers and RX FIFOs are empty
