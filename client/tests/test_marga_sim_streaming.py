@@ -1020,14 +1020,14 @@ class ReceiveFlushOptionTests(StreamingTestCase):
             with self.subTest(options=options), simulator(TX_STREAMING, *options) as sim:
                 modes = sim.request({'resident_tx_modes': 0})[0]['resident_tx_modes']
                 # One new key next to the entries that a client reads. Those are as they were,
-                # and the client of this tree, which knows nothing of the key, reads them.
+                # and the client reports the key as capabilities.rx_flush_ms.
                 self.assertEqual(modes, {'version': 1, 'general': general, 'general_ring': ring,
                                          'rx_flush_ms': interval})
                 for prefer_ring in (False, True):
                     with sim.connect() as sock:
                         capabilities = query_tx_stream(sock, prefer_ring=prefer_ring)
-                    self.assertEqual((capabilities.protocol, capabilities.idle),
-                                     ('TXS2' if prefer_ring else 'TXS1', True))
+                    self.assertEqual((capabilities.protocol, capabilities.idle, capabilities.rx_flush_ms),
+                                     ('TXS2' if prefer_ring else 'TXS1', True, interval))
                 self.assertEqual(sim.close(), 0)
                 self.assertEqual('TX streaming Rx flush interval' in sim.stdout, interval > 0)
         # An interval of zero is no flush, and is accepted without TX streaming too.

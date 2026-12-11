@@ -31,6 +31,7 @@ _MAX_RING_TOTAL_WORDS = 64 * 1024**2
 _MAX_RING_WORDS = 1024**2
 _MAX_FRAME_WORDS = 16_384
 _MAX_PREFILL_WORDS = 65_531
+_MAX_RX_FLUSH_MS = 1000
 _MIN_START_TICKS = 6_250_000
 _PARK_WORDS = (0x00088000, 0x00098000, 0x000A8000, 0x000B8000)
 _READ_SIZE = 64 * 1024
@@ -71,6 +72,8 @@ class TxStreamCapabilities:
     protocol: str = 'TXS1'
     buffer_words: int | None = None
     max_prefill_words: int | None = None
+    # Interval of the server's Rx time flush in ms; 0: off. None: a server without the option.
+    rx_flush_ms: int | None = None
 
     def __post_init__(self):
         max_words = _MAX_RING_TOTAL_WORDS if self.protocol == 'TXS2' else _MAX_WORDS
@@ -89,6 +92,9 @@ class TxStreamCapabilities:
                 raise ValueError('Invalid circular TX streaming buffer or prefill limits.')
         elif self.buffer_words is not None or self.max_prefill_words is not None:
             raise ValueError('Circular TX streaming limits require TXS2.')
+        if self.rx_flush_ms is not None and (type(self.rx_flush_ms) is not int
+                                             or not 0 <= self.rx_flush_ms <= _MAX_RX_FLUSH_MS):
+            raise ValueError('Invalid TX streaming Rx flush interval.')
 
 
 @dataclass(frozen=True)
@@ -183,6 +189,7 @@ def query_tx_stream(sock: socket.socket, *, timeout=2.0, prefer_ring=False) -> T
                 tuple(general['park_words']), registers[0] >> 24 == 0 and rx_state & 3 == 0,
                 protocol=protocol, buffer_words=general.get('buffer_words') if prefer_ring else None,
                 max_prefill_words=general.get('max_prefill_words') if prefer_ring else None,
+                rx_flush_ms=modes.get('rx_flush_ms'),
             )
         except ValueError as error:
             raise TxStreamRejected('MaRCoS reported invalid TX streaming limits.') from error

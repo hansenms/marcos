@@ -275,14 +275,14 @@ class CircularTransportTests(unittest.TestCase):
         ring = resident | {'protocol': 'TXS2', 'max_words': 64 * 1024**2,
                            'buffer_words': 1024**2, 'max_prefill_words': 65_531}
 
-        def reply(sock, include_ring=True):
+        def reply(sock, include_ring=True, **more):
             decoder = msgpack.Unpacker(raw=False)
             while (request := next(decoder, None)) is None:
                 data = sock.recv(4096)
                 self.assertTrue(data)
                 decoder.feed(data)
             self.assertEqual(set(request[4]), {'resident_tx_modes', 'regstatus', 'regrd'})
-            modes = {'version': 1, 'general': resident}
+            modes = {'version': 1, 'general': resident} | more
             if include_ring:
                 modes['general_ring'] = ring
             emit(sock, [128, 1, 0, VERSION, {'resident_tx_modes': modes, 'regstatus': [0], 'regrd': 0}, {}])
@@ -298,6 +298,17 @@ class CircularTransportTests(unittest.TestCase):
         with local_peer(lambda sock: reply(sock, include_ring=False)) as sock:
             with self.assertRaisesRegex(TxStreamRejected, 'circular TX streaming'):
                 query_tx_stream(sock, prefer_ring=True)
+
+        # The Rx flush interval: None from a server without the option, else its value.
+        self.assertIsNone(caps.rx_flush_ms)
+        for prefer_ring in (False, True):
+            for interval in (0, 5, 1000):
+                with local_peer(lambda sock, interval=interval: reply(sock, rx_flush_ms=interval)) as sock:
+                    self.assertEqual(query_tx_stream(sock, prefer_ring=prefer_ring).rx_flush_ms, interval)
+        for bad in (-1, 1001, 5.0, '5', True):
+            with local_peer(lambda sock, bad=bad: reply(sock, rx_flush_ms=bad)) as sock:
+                with self.assertRaisesRegex(TxStreamRejected, 'invalid TX streaming limits'):
+                    query_tx_stream(sock, prefer_ring=True)
 
     def test_credit_splits_frames_and_keeps_draining_during_rx_callback(self):
         caps = self.capabilities()

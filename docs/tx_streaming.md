@@ -49,9 +49,9 @@ The rule: in a TX streaming run, when a pair is read from the receive FIFOs into
 
 What changes for a client:
 
-- More and smaller Rx responses: any number of pairs from one upward, on either lane. The wire format, the order of the samples, the `chunk_index` sequence and the totals are the same. `marcos_client.tx_stream` needs no change and has none.
+- More and smaller Rx responses: any number of pairs from one upward, on either lane. The wire format, the order of the samples, the `chunk_index` sequence and the totals are the same. `marcos_client.tx_stream` needs no change to receive them.
 - `on_rx` runs once per response, so more often. It must return quickly, as before: on TXS2 the client keeps at most eight batches of responses for a callback that falls behind.
-- The capability reply has one more key next to `general` and `general_ring`: `resident_tx_modes.rx_flush_ms`, the interval in milliseconds, 0 when the flush is off. A server without the option does not send the key. `query_tx_stream` does not report it; read it with a `resident_tx_modes` request.
+- The capability reply has one more key next to `general` and `general_ring`: `resident_tx_modes.rx_flush_ms`, the interval in milliseconds, 0 when the flush is off. A server without the option does not send the key. `query_tx_stream` reports it as `TxStreamCapabilities.rx_flush_ms`, `None` when the key is absent.
 - With the flush on, the terminal reply carries one more info line, `rx time flush: interval=N ms, partial chunks sent=K`, where K counts the responses that were sent by time.
 - If N is longer than a receive window and shorter than the gap behind it, every window arrives as one response of its own. A shorter N splits a window; a longer one can put several windows into one response.
 
